@@ -22,6 +22,7 @@ Load-bearing contract (judge p6.5.a2 APPROVE 2026-06-17):
 
 from __future__ import annotations
 
+import calendar
 import sqlite3
 import time
 
@@ -89,10 +90,11 @@ def compute_session_recency(conn, session_id: str) -> dict:
     if not last_ts_iso:
         return {"last_capture_ts": None, "recency_seconds": None, "recency_warn": False}
     try:
-        last_ts_epoch = int(time.mktime(time.strptime(last_ts_iso, "%Y-%m-%dT%H:%M:%S")))
-        # api_calls timestamps are stored in UTC; convert via gmtime
-        # offset. mktime treats the parsed struct as local — adjust.
-        last_ts_epoch -= time.timezone if time.daylight == 0 else time.altzone
+        # api_calls timestamps are stored in UTC: timegm treats the
+        # parsed struct as UTC directly. (mktime + a static daylight
+        # correction was wrong by +3600s for winter dates in any
+        # DST-observing zone — release-brief Phase 0.5 regression.)
+        last_ts_epoch = int(calendar.timegm(time.strptime(last_ts_iso, "%Y-%m-%dT%H:%M:%S")))
     except (ValueError, TypeError):
         return {"last_capture_ts": None, "recency_seconds": None, "recency_warn": False}
     now = int(time.time())
@@ -134,8 +136,9 @@ def _recency_from_last_activity(last_activity_iso: str | None) -> dict:
     if not last_activity_iso:
         return {"last_capture_ts": None, "recency_seconds": None, "recency_warn": False}
     try:
-        last_ts_epoch = int(time.mktime(time.strptime(last_activity_iso, "%Y-%m-%dT%H:%M:%S")))
-        last_ts_epoch -= time.timezone if time.daylight == 0 else time.altzone
+        # UTC-stored timestamp: same timegm conversion as
+        # compute_session_recency (see comment there).
+        last_ts_epoch = int(calendar.timegm(time.strptime(last_activity_iso, "%Y-%m-%dT%H:%M:%S")))
     except (ValueError, TypeError):
         return {"last_capture_ts": None, "recency_seconds": None, "recency_warn": False}
     now = int(time.time())

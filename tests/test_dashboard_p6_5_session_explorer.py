@@ -16,6 +16,8 @@ Phase B = failing tests first (TDD).
 
 from __future__ import annotations
 
+import calendar
+import os
 import sqlite3
 import time
 
@@ -445,4 +447,75 @@ class TestJsonlFlag:
         }
         result = dashboard_session_explorer.enrich_session_row(conn, row)
         assert result["jsonl"] is True
+        assert result["recency_warn"] is True
+
+
+# ---------------------------------------------------------------------------
+# TestRecencyUTCConversionIsDSTIndependent (release-brief Phase 0.5 regression)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pacific_tz():
+    """Force a DST-observing zone so the winter-offset bug is reproducible
+    even on UTC CI runners, then restore the process TZ afterwards."""
+    old_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "America/Los_Angeles"
+    time.tzset()
+    yield
+    if old_tz is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = old_tz
+    time.tzset()
+
+
+class TestRecencyUTCConversionIsDSTIndependent:
+    """Regression: UTC ISO timestamps must round-trip to epoch exactly,
+    regardless of the DST state at the PARSED date.
+
+    The pre-fix code corrected `time.mktime()` with `altzone` whenever
+    `time.daylight != 0` — a static "zone has a DST rule" flag — so a
+    winter-dated UTC timestamp parsed in a DST-observing zone came back
+    +3600s late: recency read 1h fresher than truth and the 24h warn
+    fired an hour late (Nov–Mar). UTC CI runners (daylight == 0) never
+    saw it. Pin both call sites with a fixed January date + frozen now."""
+
+    _WINTER_ISO = "2026-01-15T00:00:00"  # PST in America/Los_Angeles
+
+    def _true_epoch(self):
+        return calendar.timegm(time.strptime(self._WINTER_ISO, "%Y-%m-%dT%H:%M:%S"))
+
+    def test_api_calls_path_winter_date_exact_recency(self, conn, pacific_tz, monkeypatch):
+        from claude_monitoring import dashboard_session_explorer
+
+        fixed_now = self._true_epoch() + 90000  # 25h later -> warn MUST fire
+        monkeypatch.setattr(time, "time", lambda: fixed_now)
+        conn.execute(
+            """INSERT INTO api_calls
+               (timestamp, session_id, endpoint_path, destination_service,
+                input_tokens, output_tokens, destination_host, http_method,
+                http_status, source)
+               VALUES (?, 'dst-w', '/v1/messages', 'anthropic',
+                       0, 0, 'api.anthropic.com', 'POST', 200, 'proxy')""",
+            (self._WINTER_ISO,),
+        )
+        result = dashboard_session_explorer.compute_session_recency(conn, "dst-w")
+        assert result["recency_seconds"] == 90000
+        assert result["recency_warn"] is True
+
+    def test_last_activity_path_winter_date_exact_recency(self, conn, pacific_tz, monkeypatch):
+        from claude_monitoring import dashboard_session_explorer
+
+        fixed_now = self._true_epoch() + 90000
+        monkeypatch.setattr(time, "time", lambda: fixed_now)
+        row = {
+            "session_id": "dst-cli",
+            "source": "cli",
+            "total_turns": 1,
+            "total_input_tokens": 1,
+            "last_activity": self._WINTER_ISO,
+        }
+        result = dashboard_session_explorer.enrich_session_row(conn, row)
+        assert result["recency_seconds"] == 90000
         assert result["recency_warn"] is True
