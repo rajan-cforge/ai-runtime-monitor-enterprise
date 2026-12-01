@@ -18,6 +18,7 @@ from importlib import resources
 from typing import Any
 from urllib.parse import unquote
 
+from claude_monitoring.agents import actions as actions_mod
 from claude_monitoring.agents import entitlements, mcp, registry, runstate, summary
 from claude_monitoring.agents.findings import Finding, ReadContext, run_readers
 from claude_monitoring.agents.model import Agent, Tri, tilde
@@ -45,12 +46,15 @@ _STATIC = {
     "/agents.css": ("agents.css", "text/css; charset=utf-8"),
 }
 _NOT_BUILT = {
-    "mcp_runtime": "which MCP servers were called at runtime is not built yet (track T3)",
-    "actions": "per-agent actions are not built yet (track T3)",
+    "mcp_runtime": "which MCP servers were called at runtime was not read",
+    "actions": "per-agent actions were not read",
 }
 _NO_MCP_LOCATION = "this agent's MCP configuration location is not known to Vigil"
 _READERS_DID_NOT_RUN = "the permission readers did not run"
-_TOUCHED_NOT_BUILT = "touched evidence is not built yet (track T3)"
+_ACTIONS_NOT_READ = "the activity tables were not read"
+_NO_SESSIONS = "no session telemetry for this agent"
+_NO_HOSTS = "no API traffic recorded for this agent in 7d"
+_UNATTRIBUTED_REASON = "filesystem-watcher rows carry no session id"
 _MAX_PROJECTS = 50
 _MAX_REASONS = 6
 
@@ -69,6 +73,9 @@ class Collected:
     """agent id -> shown project path -> time of its last session."""
     mcp: dict[str, mcp.ScanResult] = field(default_factory=dict)
     """agent id -> the MCP servers it configures."""
+    actions: dict[str, actions_mod.AgentActions] | None = None
+    """agent id -> what it did in the window. ``None`` when the activity tables were not read."""
+    unattributed_file_events: int | None = None
 
 
 def _session_projects(conn: Any, agent_types: tuple[str, ...]) -> dict[str, str]:
@@ -139,6 +146,13 @@ def collect() -> Collected:
     try:
         agents = registry.discover_agents(ctx, conn)
         last_seen = {a.id: _session_projects(conn, a.session_agent_types) for a in agents}
+        read_only = ReadContext(home=ctx.home)
+        acts: dict[str, actions_mod.AgentActions] | None = None
+        unattributed: int | None = None
+        if conn is not None:
+            credentials = scan_credentials(read_only)
+            acts = {a.id: actions_mod.collect_actions(conn, a, credentials, ctx.home) for a in agents}
+            unattributed = actions_mod.unattributed_file_events(conn)
     finally:
         if conn is not None:
             conn.close()
@@ -158,7 +172,10 @@ def collect() -> Collected:
         agent_id: {tilde(path, ctx.home) or path: when for path, when in paths.items()}
         for agent_id, paths in last_seen.items()
     }
-    return assemble(agents, states, ctx, read_ctx, projects, process_args, shown_last)
+    collected = assemble(agents, states, ctx, read_ctx, projects, process_args, shown_last)
+    collected.actions = acts
+    collected.unattributed_file_events = unattributed
+    return collected
 
 
 def _now() -> str:
@@ -179,7 +196,11 @@ def _status(c: Collected, agent: Agent | None = None) -> dict[str, dict[str, Any
     if not c.readers_ran:
         status["permissions"] = _unknown(_READERS_DID_NOT_RUN)
         status["credentials"] = _unknown(_READERS_DID_NOT_RUN)
-    status["touched"] = _unknown(_TOUCHED_NOT_BUILT)
+    if c.actions is None:
+        status["touched"] = _unknown(_ACTIONS_NOT_READ)
+    else:
+        status.pop("actions", None)
+        status.pop("mcp_runtime", None)
     gaps = registry.discovery_gaps(c.ctx)
     if gaps:
         status["discovery"] = _unknown("; ".join(gaps) + ": an agent missing from this list may still be installed")
@@ -205,6 +226,25 @@ def _level(states: list[Tri], reasons: list[str], empty_reason: str) -> dict[str
         shown += f"; and {len(distinct) - _MAX_REASONS} more reasons"
     level = "none" if unknown == len(states) else "partial"
     return {"level": level, "reason": shown or "unknown cells", "cells": len(states), "unknown": unknown}
+
+
+def _acts(agent: Agent, c: Collected) -> actions_mod.AgentActions | None:
+    return c.actions.get(agent.id) if c.actions is not None else None
+
+
+def _actions_coverage(agent: Agent, c: Collected) -> dict[str, Any]:
+    """Four facts: commands, files, installs, hosts. No sessions means none of them is known."""
+    acts = _acts(agent, c)
+    if c.actions is None:
+        return _level([], [], _NOT_BUILT["actions"])
+    if acts is None or not acts.has_sessions:
+        return _level([], [], _NO_SESSIONS)
+    if acts.error:
+        return _level([Tri.UNKNOWN] * 4, [acts.error] * 4, acts.error)
+    tools = Tri.YES if acts.has_tool_telemetry else Tri.UNKNOWN
+    hosts = Tri.YES if acts.hosts else Tri.UNKNOWN
+    reasons = ["" if tools is Tri.YES else actions_mod.REASON_NO_TELEMETRY] * 3 + ["" if acts.hosts else _NO_HOSTS]
+    return _level([tools, tools, tools, hosts], reasons, _NO_SESSIONS)
 
 
 def _is_credential_edge(f: Finding) -> bool:
@@ -234,15 +274,17 @@ def _coverage(agent: Agent, state: RunState, c: Collected) -> dict[str, dict[str
         else:
             kinds.setdefault(kind, Tri.YES)
     out["integrations"] = _level([*kinds.values(), Tri.UNKNOWN], [*reasons, gap], gap)
-    out["actions"] = {"level": "none", "reason": _NOT_BUILT["actions"], "cells": 0, "unknown": 0}
+    out["actions"] = _actions_coverage(agent, c)
     return out
 
 
-def _edge(f: Finding) -> dict[str, Any]:
+def _edge(f: Finding, acts: actions_mod.AgentActions | None, known: bool) -> dict[str, Any]:
+    credential_id = f"cred:{f.key}:{f.label}@{f.location}"
+    touched = actions_mod.touched_state(acts, credential_id) if known else _unknown(_ACTIONS_NOT_READ)
     return {
-        "credential_id": f"cred:{f.key}:{f.label}@{f.location}",
+        "credential_id": credential_id,
         "reach": {"state": f.state.value, "basis": f.basis, "reason": f.reason},
-        "touched": _unknown(_TOUCHED_NOT_BUILT),
+        "touched": touched,
     }
 
 
@@ -312,6 +354,7 @@ def _summary(agent: Agent, state: RunState, c: Collected) -> dict[str, Any]:
             "components": len(agent.components),
             "credentials_in_reach": sum(1 for f in edges if f.state is Tri.YES) if c.readers_ran else None,
             "credentials_reach_unknown": sum(1 for f in edges if f.state is Tri.UNKNOWN) if c.readers_ran else None,
+            "credentials_touched": len(_acts(agent, c).touched) if _acts(agent, c) is not None else None,
             "projects": len({f.scope for f in found if f.scope.startswith("project:")}),
             "notable": _notable_count(found),
             "plugins": sum(1 for f in found if f.key == "plugin" and f.state is Tri.YES),
@@ -334,6 +377,15 @@ def _mcp_nodes(c: Collected) -> list[dict[str, Any]]:
             )
             if agent.id not in node["agents"]:
                 node["agents"].append(agent.id)
+    for agent in c.agents:
+        for node_id, seen in _runtime(agent, c).items():
+            if node_id not in nodes:  # called at runtime, accounted for by no configuration
+                nodes[node_id] = {
+                    "id": node_id, "name": seen["name"], "fingerprint": "unknown", "transport": None, "command": None,
+                    "args": [], "url": None, "env_var_names": [], "header_names": [], "masked_parts": 0, "agents": [],
+                }  # fmt: skip
+            if agent.id not in nodes[node_id]["agents"]:
+                nodes[node_id]["agents"].append(agent.id)
     names: dict[str, int] = {}
     for node in nodes.values():
         names[node["name"]] = names.get(node["name"], 0) + 1
@@ -369,15 +421,49 @@ def _credential_nodes(c: Collected) -> list[dict[str, Any]]:
         for f in c.findings.get(agent.id, []):
             if _is_credential_edge(f):
                 reach.setdefault(f"cred:{f.key}:{f.label}@{f.location}", []).append(f.state)
-    return [
-        {
-            **cred.to_dict(),
-            "agents_in_reach": sum(1 for s in reach.get(cred.id, []) if s is Tri.YES),
-            "agents_reach_unknown": sum(1 for s in reach.get(cred.id, []) if s is Tri.UNKNOWN),
-            "touched": _unknown(_TOUCHED_NOT_BUILT),
-        }
-        for cred in c.credentials
-    ]
+    nodes = []
+    for cred in c.credentials:
+        touched: dict[str, Any]
+        if c.actions is None:
+            touched = _unknown(_ACTIONS_NOT_READ)
+        else:
+            who = [a.id for a in c.agents if a.id in c.actions and cred.id in c.actions[a.id].touched]
+            if who:
+                count = sum(c.actions[a].touched[cred.id]["count"] for a in who)
+                touched = {"state": Tri.YES.value, "agents": who, "count": count}
+            else:
+                touched = _unknown(actions_mod.REASON_NO_REFERENCE)
+        nodes.append(
+            {
+                **cred.to_dict(),
+                "agents_in_reach": sum(1 for s in reach.get(cred.id, []) if s is Tri.YES),
+                "agents_reach_unknown": sum(1 for s in reach.get(cred.id, []) if s is Tri.UNKNOWN),
+                "touched": touched,
+            }
+        )
+    nodes.sort(key=lambda n: (n["touched"]["state"] != Tri.YES.value, n["kind"], n["label"]))
+    return nodes
+
+
+def _runtime(agent: Agent, c: Collected) -> dict[str, dict[str, Any]]:
+    """node id -> {calls, join, reason} for the MCP servers this agent called in the window."""
+    acts = _acts(agent, c)
+    scan = c.mcp.get(agent.id)
+    definitions = scan.definitions if scan else []
+    out: dict[str, dict[str, Any]] = {}
+    for call in acts.mcp_calls if acts else []:
+        node_id, join, reason = mcp.attach_runtime(call["server"], definitions, call["cwd"])
+        entry = out.setdefault(node_id, {"name": call["server"], "calls": 0, "join": join, "reason": reason})
+        entry["calls"] += call["calls"]
+        if join != "exact":
+            entry["join"] = join
+    return out
+
+
+def _unattributed(c: Collected) -> dict[str, Any]:
+    if c.unattributed_file_events is None:
+        return _unknown(_ACTIONS_NOT_READ)
+    return {"file_events": c.unattributed_file_events, "reason": _UNATTRIBUTED_REASON}
 
 
 def build_list(c: Collected) -> dict[str, Any]:
@@ -389,8 +475,38 @@ def build_list(c: Collected) -> dict[str, Any]:
         "agents": [_brief(_summary(a, c.states[a.id], c)) for a in c.agents],
         "credentials": _credential_nodes(c),
         "mcp_servers": _mcp_nodes(c),
-        "unattributed": _unknown(_NOT_BUILT["actions"]),
+        "unattributed": _unattributed(c),
         "status": _status(c),
+    }
+
+
+def _actions_detail(agent: Agent, c: Collected) -> dict[str, Any]:
+    """The ``actions`` block of the detail response."""
+    acts = _acts(agent, c)
+    if c.actions is None:
+        return _unknown(_NOT_BUILT["actions"])
+    if acts is None or not acts.has_sessions:
+        return _unknown(_NO_SESSIONS)
+    if acts.error:
+        return _unknown(acts.error)
+    no_tools = None if acts.has_tool_telemetry else actions_mod.REASON_NO_TELEMETRY
+    tool_state = Tri.YES.value if acts.has_tool_telemetry else Tri.UNKNOWN.value
+    files: dict[str, Any] = {"state": tool_state, **acts.files, "join": acts.join,
+                             "source": "Read, Edit and Write tool events"}  # fmt: skip
+    if no_tools:
+        files["reason"] = no_tools
+    return {
+        "window": WINDOW,
+        "join": acts.join,
+        "commands": {
+            "state": tool_state,
+            "reason": no_tools,
+            "total": acts.commands_total,
+            "recent": acts.recent_commands,
+        },
+        "installs": {"state": tool_state, "reason": no_tools, "total": acts.installs_total},
+        "hosts": {"state": Tri.YES.value, "items": acts.hosts} if acts.hosts else _unknown(_NO_HOSTS),
+        "files": files,
     }
 
 
@@ -401,7 +517,9 @@ def build_detail(agent_id: str, c: Collected) -> dict[str, Any] | None:
         return None
     agent = next(a for a in c.agents if a.id == canonical)
     found = c.findings.get(agent.id, [])
-    edges = [_edge(f) for f in found if _is_credential_edge(f)]
+    acts = _acts(agent, c)
+    edges = [_edge(f, acts, c.actions is not None) for f in found if _is_credential_edge(f)]
+    edges.sort(key=lambda e: e["touched"]["state"] != Tri.YES.value)  # touched first
     mine = {e["credential_id"] for e in edges}
     reach_yes: dict[str, list[str]] = {}
     for other in c.agents:
@@ -414,16 +532,32 @@ def build_detail(agent_id: str, c: Collected) -> dict[str, Any] | None:
         if cred.id in mine
     }
     scan = c.mcp.get(agent.id)
+    runtime = _runtime(agent, c)
+    has_mcp_telemetry = bool(acts and (acts.mcp_calls or acts.has_tool_telemetry))
+    if c.actions is None:
+        not_seen = _unknown(_NOT_BUILT["mcp_runtime"])
+    else:
+        not_seen = _unknown("no call recorded in 7d" if has_mcp_telemetry else "no MCP telemetry for this agent")
     mcp_edges: dict[str, dict[str, Any]] = {}
     for d in scan.definitions if scan else []:
+        seen = runtime.get(d.id)
         mcp_edges.setdefault(
             d.id,
             {
                 "mcp_server_id": d.id,
                 "configured": {"state": Tri.YES.value, "scope": d.scope, "source": d.source},
-                "seen_at_runtime": _unknown(_NOT_BUILT["mcp_runtime"]),
+                "seen_at_runtime": {"state": Tri.YES.value, "calls": seen["calls"], "join": seen["join"]}
+                if seen
+                else not_seen,
             },
         )
+    for node_id, seen in runtime.items():
+        if node_id not in mcp_edges:
+            mcp_edges[node_id] = {
+                "mcp_server_id": node_id,
+                "configured": _unknown(seen["reason"] or "not found in this agent's configuration"),
+                "seen_at_runtime": {"state": Tri.YES.value, "calls": seen["calls"], "join": seen["join"]},
+            }
     mcp_entities = {
         node["id"]: {
             **{k: v for k, v in node.items() if k not in ("id", "agents")},
@@ -447,7 +581,7 @@ def build_detail(agent_id: str, c: Collected) -> dict[str, Any] | None:
             "plugins": [f.to_dict() for f in found if f.category == "integration" and f.key == "plugin"],
             "hooks": [f.to_dict() for f in found if f.category == "integration" and f.key == "hooks_configured"],
             "entities": {"credentials": entities, "mcp_servers": mcp_entities},
-            "actions": _unknown(_NOT_BUILT["actions"]),
+            "actions": _actions_detail(agent, c),
             "status": _status(c, agent),
         }
     )

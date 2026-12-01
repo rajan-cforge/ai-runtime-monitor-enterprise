@@ -633,3 +633,133 @@ class TestMcpThroughTheApi:
         rows = {a["id"]: a for a in api.build_list(wired)["agents"]}
         assert rows["claude-code"]["counts"]["mcp_servers"] == 2 and rows["cursor"]["counts"]["mcp_servers"] == 2
         assert rows["sculptor"]["counts"]["mcp_servers"] is None
+
+
+# ---------------------------------------------------------------------------
+# Actions and touched through the API (Day 3 item 3)
+# ---------------------------------------------------------------------------
+
+ACTION_SECRET = "ghp_PLANTEDapiACTIONS000000000000000000000001"
+
+
+@pytest.fixture
+def acted(wired):
+    """The wired machine plus a week of planted Claude Code activity."""
+    import dataclasses
+    import datetime
+    import sqlite3
+
+    from claude_monitoring.agents import actions
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, session_id TEXT,
+                             event_type TEXT NOT NULL, source_layer TEXT NOT NULL, data_json TEXT NOT NULL);
+        CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, agent_type TEXT, last_activity TEXT);
+        CREATE TABLE api_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, session_id TEXT, destination_host TEXT);
+        CREATE TABLE agent_dependencies (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, session_id TEXT,
+                                         agent_type TEXT, action TEXT NOT NULL, package_manager TEXT NOT NULL, package_name TEXT NOT NULL);
+        CREATE TABLE file_events (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, path TEXT NOT NULL,
+                                  operation TEXT NOT NULL, session_id TEXT);
+        """
+    )
+    home = wired.ctx.home
+    conn.execute("INSERT INTO sessions VALUES ('s1', ?, 'claude_code', 'x')", (str(home / "Projects" / "x"),))
+    ts = "2026-11-30T09:00:00.000Z"
+
+    def event(kind, data):
+        conn.execute(
+            "INSERT INTO events (timestamp, session_id, event_type, source_layer, data_json) VALUES (?,?,?,?,?)",
+            (ts, "s1", kind, "jsonl", json.dumps(data)),
+        )
+
+    event("tool_use", {"name": "Bash", "input": {"command": "aws s3 ls --profile prod-admin"}})
+    event(
+        "tool_use", {"name": "Bash", "input": {"command": f"curl -H 'Authorization: Bearer {ACTION_SECRET}' https://x"}}
+    )
+    event("tool_use", {"name": "Read", "input": {"file_path": str(home / ".ssh" / "id_ed25519")}})
+    event("tool_use", {"name": "Edit", "input": {"file_path": "/tmp/a"}})
+    event("mcp_call", {"server": "fs", "tool_name": "read"})
+    event("mcp_call", {"server": "plugin_playwright", "tool_name": "click"})
+    conn.execute(
+        "INSERT INTO file_events (timestamp, path, operation) VALUES ('2026-11-30T09:00:00+00:00', '/x', 'modified')"
+    )
+    now = datetime.datetime(2026, 12, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    acts = {a.id: actions.collect_actions(conn, a, wired.credentials, home, now=now) for a in wired.agents}
+    return dataclasses.replace(
+        wired, actions=acts, unattributed_file_events=actions.unattributed_file_events(conn, now=now)
+    )
+
+
+class TestActionsThroughTheApi:
+    def test_detail_actions_for_an_agent_with_telemetry(self, acted):
+        a = api.build_detail("claude-code", acted)["actions"]
+        assert a["window"] == "7d" and a["join"] == "exact"
+        assert a["commands"]["total"] == 2 and len(a["commands"]["recent"]) == 2
+        assert a["files"] == {"state": "known-yes", "read": 1, "edited": 1, "written": 0, "join": "exact",
+                              "source": "Read, Edit and Write tool events"}  # fmt: skip
+        assert a["installs"]["total"] == 0
+        assert a["hosts"]["state"] == "unknown" and a["hosts"]["reason"]
+        assert ACTION_SECRET not in json.dumps(a)
+
+    def test_agent_without_sessions_reads_unknown_not_zero(self, acted):
+        a = api.build_detail("sculptor", acted)["actions"]
+        assert a == {"state": "unknown", "reason": "no session telemetry for this agent"}
+
+    def test_touched_on_edges_and_sorted_first(self, acted):
+        d = api.build_detail("claude-code", acted)
+        states = [e["touched"]["state"] for e in d["credentials"]]
+        assert states == sorted(states, key=lambda s: s != "known-yes") and states[0] == "known-yes"
+        by_id = {e["credential_id"]: e["touched"] for e in d["credentials"]}
+        profile = by_id["cred:aws_profile:prod-admin@~/.aws/config"]
+        assert profile["count"] == 1 and profile["evidence"][0]["type"] == "command_reference"
+        key = by_id["cred:ssh_key:id_ed25519@~/.ssh"]
+        assert key["evidence"][0]["type"] == "tool_event"
+        other = by_id["cred:agent_auth_file:codex auth.json@~/.codex/auth.json"]
+        assert other == {"state": "unknown",
+                         "reason": "no reference recorded in 7d; indirect and default-credential use not observable"}  # fmt: skip
+        assert "known-no" not in json.dumps([e["touched"] for e in d["credentials"]])
+
+    def test_agents_without_tool_telemetry_have_the_other_reason(self, acted):
+        d = api.build_detail("sculptor", acted)
+        assert {e["touched"]["reason"] for e in d["credentials"]} == {"no tool telemetry for this agent"}
+
+    def test_list_counts_touched_and_nodes_say_who(self, acted):
+        payload = api.build_list(acted)
+        rows = {a["id"]: a for a in payload["agents"]}
+        assert rows["claude-code"]["counts"]["credentials_touched"] == 2
+        assert rows["sculptor"]["counts"]["credentials_touched"] == 0
+        node = next(c for c in payload["credentials"] if c["label"] == "prod-admin")
+        assert node["touched"] == {"state": "known-yes", "agents": ["claude-code"], "count": 1}
+        untouched = next(c for c in payload["credentials"] if c["kind"] == "agent_auth_file")
+        assert untouched["touched"]["state"] == "unknown" and untouched["touched"]["reason"]
+        assert payload["unattributed"] == {"file_events": 1, "reason": "filesystem-watcher rows carry no session id"}
+        assert "touched" not in payload["status"] and "actions" not in payload["status"]
+        assert len(json.dumps(payload)) < 24_000
+
+    def test_actions_coverage_counts_facts(self, acted):
+        cov = api.build_detail("claude-code", acted)["coverage"]["actions"]
+        assert cov["level"] == "partial" and cov["cells"] == 4 and cov["unknown"] == 1
+        assert api.build_detail("sculptor", acted)["coverage"]["actions"]["level"] == "none"
+
+    def test_mcp_runtime_attaches_to_the_configured_node_or_unknown(self, acted):
+        d = api.build_detail("claude-code", acted)
+        edges = {e["mcp_server_id"]: e for e in d["mcp_servers"]}
+        fs = next(e for i, e in edges.items() if i.startswith("mcp:fs#"))
+        assert fs["seen_at_runtime"] == {"state": "known-yes", "calls": 1, "join": "exact"}
+        runtime_only = edges["mcp:plugin_playwright#unknown"]
+        assert runtime_only["configured"]["state"] == "unknown" and runtime_only["configured"]["reason"]
+        assert runtime_only["seen_at_runtime"]["calls"] == 1
+        remote = next(e for i, e in edges.items() if i.startswith("mcp:remote#"))
+        assert remote["seen_at_runtime"] == {"state": "unknown", "reason": "no call recorded in 7d"}
+        nodes = {n["id"]: n for n in api.build_list(acted)["mcp_servers"]}
+        assert nodes["mcp:plugin_playwright#unknown"]["agents"] == ["claude-code"]
+        assert nodes["mcp:plugin_playwright#unknown"]["fingerprint"] == "unknown"
+
+    def test_no_planted_value_with_actions(self, acted):
+        blob = json.dumps(api.build_list(acted))
+        for agent in acted.agents:
+            blob += json.dumps(api.build_detail(agent.id, acted))
+        for value in [*WIRED_SECRETS.values(), ACTION_SECRET, str(acted.ctx.home)]:
+            assert value not in blob
