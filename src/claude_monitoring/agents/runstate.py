@@ -17,8 +17,8 @@ arguments are written by the process, so parsing them does not converge.
 
 "Not running" is reported only when nothing contradicts it (INV-C). It
 becomes ``unknown`` with the reason when the sweep is empty, when a process
-of this user has no readable executable and no readable ancestor to
-classify it by, when launchd cannot settle a service agent, when the agent has no
+of this user has no readable executable and its direct parent is not a
+real application that would account for it, when launchd cannot settle a service agent, when the agent has no
 install to match against, and, for an agent that runs under node, when at
 least one node process could not be classified.
 
@@ -54,6 +54,9 @@ _NODE_FAMILY_RE = re.compile(r"^(node|bun|deno)[\d.]*$", re.IGNORECASE)
 """Every interpreter-hosted agent in the registry is a node package, so only an
 unclassified process of this family can be one of them."""
 _PID_FILE_SLACK_SECONDS = 2.0
+_APP_BUNDLE_MARK = ".app/Contents/"
+_SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "login", "tmux", "screen", "env"})
+_STATES = frozenset({RUNNING, NOT_RUNNING, UNKNOWN})
 _MAX_PARENT_HOPS = 64
 _HEURISTIC_VIAS = frozenset({"argv0"})
 
@@ -122,6 +125,14 @@ class RunState:
     reason: str | None = None
     join: str | None = None
     processes: list[MatchedProcess] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.state not in _STATES:
+            raise ValueError("state must be running, not-running or unknown")
+        if self.state == UNKNOWN and not self.reason:
+            raise ValueError("an unknown run-state must carry a reason")
+        if self.state != UNKNOWN and self.reason:
+            raise ValueError("a reason is only allowed on an unknown run-state")
 
     @property
     def tri(self) -> Tri:
@@ -270,14 +281,19 @@ def _match_by_path(proc: ProcessInfo, anchors: list[tuple[str, str]]) -> tuple[s
     return None
 
 
-def _has_readable_ancestor(proc: ProcessInfo, by_pid: dict[int, ProcessInfo]) -> bool:
-    """True when some ancestor of ``proc`` has a readable executable path."""
-    cursor, hops = proc.ppid, 0
-    while cursor in by_pid and hops < _MAX_PARENT_HOPS:
-        if by_pid[cursor].exe:
-            return True
-        cursor, hops = by_pid[cursor].ppid, hops + 1
-    return False
+def _classified_by_parent(proc: ProcessInfo, by_pid: dict[int, ProcessInfo]) -> bool:
+    """True when the direct parent is a real application, so the child is part of it.
+
+    The parent must have a readable executable inside an app bundle and must
+    not be a shell or an interpreter. A shell, a terminal's shell, launchd
+    or a plain daemon proves nothing: those are how agents get launched.
+    Only the direct parent is considered.
+    """
+    parent = by_pid.get(proc.ppid)
+    if parent is None or not parent.exe or _APP_BUNDLE_MARK not in parent.exe:
+        return False
+    name = Path(parent.exe).name
+    return not (is_interpreter(name) or name.lstrip("-") in _SHELLS)
 
 
 def _match_launchd(
@@ -305,6 +321,36 @@ def _match_launchd(
             else:
                 matched.setdefault(pid, (agent.id, "launchd"))
     return doubts
+
+
+def _count_unclassified(
+    procs: list[ProcessInfo], by_pid: dict[int, ProcessInfo], settled: set[int], attributed: set[int]
+) -> tuple[int, int]:
+    """Count this user's processes that could not be read, and node processes that could not be classified.
+
+    ``settled`` are pids already matched to an agent or excluded as Vigil.
+    ``attributed`` are pids attributed to an agent through a parent.
+
+    A process with no readable executable (rulings 2026-12-01):
+    (a) ``argv[0]`` names a node-family interpreter: an unclassified node process.
+    (b) it descends from an agent, or its direct parent is a real application
+        (inside an app bundle, not a shell or interpreter): it is accounted for.
+    (c) anything else with a non-interpreter ``argv[0]``: unreadable.
+    """
+    unreadable = opaque = 0
+    for proc in procs:
+        if proc.pid in settled or not proc.same_user:
+            continue
+        if proc.exe:
+            if _NODE_FAMILY_RE.match(Path(proc.exe).name) and script_argument(proc.cmdline) is None:
+                opaque += 1
+            continue
+        argv0 = Path(proc.cmdline[0]).name if proc.cmdline else ""
+        if _NODE_FAMILY_RE.match(argv0):
+            opaque += 1
+        elif not is_interpreter(argv0) and proc.pid not in attributed and not _classified_by_parent(proc, by_pid):
+            unreadable += 1
+    return unreadable, opaque
 
 
 def compute_run_states(
@@ -345,39 +391,15 @@ def compute_run_states(
     excluded = _subtree({own}, children) | (_subtree(vigil, children) - agent_roots)
 
     matched: dict[int, tuple[str, str]] = {}
-    unreadable = opaque = 0
     for proc in procs:
-        if proc.pid in excluded:
-            continue
-        hit = _match_by_path(proc, anchors)
-        if hit is not None:
+        if proc.pid not in excluded and (hit := _match_by_path(proc, anchors)) is not None:
             matched[proc.pid] = hit
-        elif not proc.same_user:
-            continue
-        elif not proc.exe:
-            # No readable executable (ruling 2026-12-01). (a) argv[0] names an interpreter:
-            # an unclassified interpreter. (b) an ancestor has a readable executable: the
-            # process is classified by that ancestor (the parent pass below attributes it
-            # if the ancestor is an agent). (c) otherwise: unreadable.
-            argv0 = Path(proc.cmdline[0]).name if proc.cmdline else ""
-            if _NODE_FAMILY_RE.match(argv0):
-                opaque += 1
-            elif not is_interpreter(argv0) and not _has_readable_ancestor(proc, by_pid):
-                unreadable += 1
-        elif _NODE_FAMILY_RE.match(Path(proc.exe).name) and script_argument(proc.cmdline) is None:
-            opaque += 1
     doubts = _match_launchd(agents, launchd_pids, by_pid, excluded, matched)
-    opaque -= sum(
-        1
-        for pid, (_, via) in matched.items()
-        if via == "launchd"
-        and _NODE_FAMILY_RE.match(Path(by_pid[pid].exe).name)
-        and script_argument(by_pid[pid].cmdline) is None
-    )
 
     found: dict[str, list[MatchedProcess]] = {a.id: [] for a in agents}
     for pid, (agent_id, via) in matched.items():
         found[agent_id].append(MatchedProcess(pid, by_pid[pid].exe or by_pid[pid].cmdline[0], via))
+    attributed: set[int] = set()
     for proc in procs:
         if proc.pid in matched or proc.pid in excluded:
             continue
@@ -385,8 +407,11 @@ def compute_run_states(
         while cursor in by_pid and cursor not in excluded and hops < _MAX_PARENT_HOPS:
             if cursor in matched:
                 found[matched[cursor][0]].append(MatchedProcess(proc.pid, proc.exe, "parent"))
+                attributed.add(proc.pid)
                 break
             cursor, hops = by_pid[cursor].ppid, hops + 1
+
+    unreadable, opaque = _count_unclassified(procs, by_pid, set(matched) | excluded, attributed)
 
     states: dict[str, RunState] = {}
     for agent in agents:

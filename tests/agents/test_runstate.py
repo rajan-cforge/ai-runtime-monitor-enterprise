@@ -442,12 +442,42 @@ class TestEmptyExecutableRuling:
         procs = [LAUNCHD, ProcessInfo(51, 1, "node", "", ("node", "server.js"))]
         assert _states(populated, procs)["gemini-cli"].state == "unknown"
 
-    def test_b_readable_non_agent_ancestor_classifies_it_as_not_an_agent(self, populated):
-        """Docker's cagent: no executable path, but it descends from a readable non-agent process."""
+    def test_b_parent_inside_an_app_bundle_classifies_it_as_not_an_agent(self, populated):
+        """Docker's cagent: no executable path, but its direct parent is inside Docker.app."""
         docker = _p(60, "/Applications/Docker.app/Contents/MacOS/com.docker.backend", ppid=1)
         cagent = ProcessInfo(61, 60, "cagent", "", ("/Applications/Docker.app/Contents/Resources/bin/cagent",))
         states = _states(populated, [LAUNCHD, docker, cagent])
+        assert all(s.state != "unknown" or "could not be read" not in s.reason for s in states.values())
         assert states["sculptor"].state == "not-running" and states["codex-cli"].state == "not-running"
+
+    def test_c_shell_parent_proves_nothing(self, populated):
+        """Shells are how agents get launched: a shell parent does not classify its child."""
+        shell = _p(90, "/bin/zsh", ppid=1)
+        hidden = ProcessInfo(91, 90, "x", "", ("./tool", "run"))
+        states = _states(populated, [LAUNCHD, shell, hidden])
+        assert states["sculptor"].state == "unknown"
+        assert states["sculptor"].reason == "1 of this user's processes could not be read"
+
+    def test_c_launchd_parent_proves_nothing(self, populated):
+        states = _states(populated, [LAUNCHD, ProcessInfo(92, 1, "x", "", ("tool",))])
+        assert states["sculptor"].state == "unknown"
+
+    def test_c_terminal_app_shell_chain_proves_nothing(self, populated):
+        """The direct parent is what counts: a shell under Terminal.app is still a shell."""
+        term = _p(93, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", ppid=1)
+        shell = _p(94, "/bin/bash", ppid=93)
+        states = _states(populated, [LAUNCHD, term, shell, ProcessInfo(95, 94, "x", "", ("x",))])
+        assert states["sculptor"].state == "unknown"
+
+    def test_c_interpreter_parent_inside_a_bundle_proves_nothing(self, populated):
+        py = _p(96, "/Applications/Some.app/Contents/Resources/python3", ppid=1)
+        states = _states(populated, [LAUNCHD, py, ProcessInfo(97, 96, "x", "", ("x",))])
+        assert states["sculptor"].state == "unknown"
+
+    def test_c_parent_outside_any_bundle_proves_nothing(self, populated):
+        daemon = _p(98, "/usr/local/bin/somed", ppid=1)
+        states = _states(populated, [LAUNCHD, daemon, ProcessInfo(99, 98, "x", "", ("x",))])
+        assert states["sculptor"].state == "unknown"
 
     def test_b_readable_agent_ancestor_attributes_it_via_parent(self, populated):
         claude = str(populated.home / ".local/share/claude/versions/2.1.333")
@@ -455,10 +485,11 @@ class TestEmptyExecutableRuling:
         rs = _states(populated, procs)["claude-code"]
         assert {p.pid: p.via for p in rs.processes} == {70: "exe", 71: "parent"}
 
-    def test_b_walks_past_unreadable_ancestors(self, populated):
+    def test_b_does_not_walk_past_the_direct_parent(self, populated):
         docker = _p(60, "/Applications/Docker.app/Contents/MacOS/com.docker.backend", ppid=1)
         procs = [LAUNCHD, docker, ProcessInfo(61, 60, "a", "", ()), ProcessInfo(62, 61, "b", "", ("b",))]
-        assert _states(populated, procs)["sculptor"].state == "not-running"
+        states = _states(populated, procs)
+        assert states["sculptor"].reason == "1 of this user's processes could not be read"
 
     def test_c_no_readable_ancestor_is_unreadable_and_carries_the_count(self, populated):
         procs = [
@@ -481,3 +512,30 @@ class TestEmptyExecutableRuling:
         assert runstate.same_user_or_unknown(None, "me") is True
         assert runstate.same_user_or_unknown("me", "me") is True
         assert runstate.same_user_or_unknown("root", "me") is False
+
+
+class TestRunStateReasonIsEnforced:
+    """An unknown run-state must say why; a known one must not carry a reason."""
+
+    def test_unknown_without_reason_is_rejected(self):
+        import pytest
+
+        with pytest.raises(ValueError, match="reason"):
+            runstate.RunState("unknown")
+        with pytest.raises(ValueError, match="reason"):
+            runstate.RunState("unknown", reason="")
+
+    def test_known_state_with_reason_is_rejected(self):
+        import pytest
+
+        with pytest.raises(ValueError, match="reason"):
+            runstate.RunState("not-running", reason="x")
+        with pytest.raises(ValueError, match="reason"):
+            runstate.RunState("running", reason="x")
+
+    def test_state_is_a_closed_set(self):
+        import pytest
+
+        with pytest.raises(ValueError, match="state"):
+            runstate.RunState("maybe")
+        assert runstate.RunState("unknown", reason="why").tri.value == "unknown"

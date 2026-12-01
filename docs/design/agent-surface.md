@@ -529,11 +529,15 @@ These were not in the approved note. Each came from running T1 against this mach
    one node process could not be classified. ✔ On this machine `npm run dev` and three
    `npx` MCP servers are unclassified, so Codex CLI and Gemini CLI read `unknown`.
    A process with no readable executable is handled in three cases: if `argv[0]` names
-   an interpreter it is an unclassified interpreter; else if an ancestor has a readable
-   executable it is classified by that ancestor (✔ Docker's `cagent` on this machine);
-   else it is unreadable and agents read `unknown` with the count. An empty process sweep
-   reads `unknown` for every agent. A process whose owner cannot be read counts as this
-   user's.
+   a node-family interpreter it is an unclassified node process; else if it descends
+   from an agent, or its direct parent is a real application (executable inside an app
+   bundle, not a shell or interpreter), it is accounted for; else it is unreadable and
+   agents read `unknown` with the count. A shell, launchd or a plain daemon as parent
+   proves nothing. ✔ On this machine Docker's `cagent` has no readable executable and
+   its direct parent is launchd, so while Docker runs every agent that is not running
+   reads `unknown (1 of this user's processes could not be read)`. An empty process
+   sweep reads `unknown` for every agent. A process whose owner cannot be read counts
+   as this user's.
 6. **No argument parsing** (ruling 2026-12-01). The only argument ever read is the one
    directly after an interpreter, and only as an absolute path. `argv0` (executable
    unreadable, absolute `argv[0]` under an anchor) is labelled `heuristic`. A LaunchAgent
