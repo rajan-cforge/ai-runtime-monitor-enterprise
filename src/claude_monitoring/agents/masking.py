@@ -27,7 +27,7 @@ _SECRET_WORD = r"(?:token|key|secret|password|passwd|pwd|auth|credential)"
 _SECRET_NAME = rf"[A-Za-z0-9_.-]*{_SECRET_WORD}[A-Za-z0-9_.-]*"
 _SECRET_NAME_END = rf"[A-Za-z0-9_.-]*{_SECRET_WORD}s?"
 """A name that ends with a secret word. Used where only whitespace separates name and value."""
-_VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"'&;|)},]+)"
+_VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"'&;|)]+)"
 
 _FLAG_RE = re.compile(rf"(?<![\w-])(--?{_SECRET_NAME})(=|\s+)({_VALUE})", re.IGNORECASE)
 _ASSIGN_RE = re.compile(rf"([\"']?\b{_SECRET_NAME}[\"']?)(\s*[:=]\s*)({_VALUE})", re.IGNORECASE)

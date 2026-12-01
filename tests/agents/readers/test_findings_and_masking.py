@@ -167,6 +167,13 @@ class TestMasking:
             ("gh auth login --with-token PLANTED32", "PLANTED32"),
             ("heroku config:set SECRET_KEY_BASE PLANTED33", "PLANTED33"),
             ("sshpass -p PLANTED34 ssh host", "PLANTED34"),
+            # --- commas and braces inside an unquoted value must not end the mask ---
+            ("tool --password=ab,PLANTED35}cd run", "PLANTED35"),
+            ("tool --token ab,PLANTED36,cd", "PLANTED36"),
+            ("DB_PASSWORD=x,PLANTED37}y ./run", "PLANTED37"),
+            ("password: a,PLANTED38", "PLANTED38"),
+            ("{token: abc}PLANTED39, x: 1}", "PLANTED39"),
+            ("set api_key ab,PLANTED40", "PLANTED40"),
         ],
     )
     def test_secret_like_values_are_masked(self, text, secret):
