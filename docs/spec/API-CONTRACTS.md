@@ -265,10 +265,22 @@ with no exception text.
 
 `status` names every section whose data is not available and why. An empty
 `credentials` or `mcp_servers` list means "none found" only when `status` has no entry
-for that section. As of the T4 skeleton, `permissions`, `credentials`, `mcp_servers`
-and `actions` are reported `unknown` there: their readers are not built yet.
+for that section. Permissions and credentials come from the readers in
+`agents/readers/`; `mcp_servers`, `actions` and each edge's `touched` are reported
+`unknown` until their track is built.
 
-Static, token-free, data-free routes: `GET /agents`, `/agents.js`, `/agents.css`.
+`credentials` are shared nodes (`id = cred:<kind>:<label>@<location>`, with `identity`),
+each with one `edges` entry per agent: `reach` (`state`, `basis`, `reason`) and
+`touched`. The detail response references nodes by `credential_id` and repeats the ones
+it uses under `entities.credentials` with `shared_with`. No credential value appears in
+either response.
+
+`coverage.<column>` is `{level, reason, cells, unknown}`: `full` = zero unknown cells,
+`partial` = some, `none` = all or no cells.
+
+Static, token-free, data-free routes: `GET /agents`, `/agents.js`, `/agents.css`. They are
+open as exact members of `dashboard_handler.OPEN_PATHS`; `agents/api.py:dispatch` asks
+`_check_auth` for every path it serves.
 
 ## 14. Future API changes
 

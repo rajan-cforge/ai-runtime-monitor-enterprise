@@ -55,13 +55,13 @@ def main(argv: list[str] | None = None) -> int:
 
     collected = api.collect()
     if args.agent_id is None:
-        payload = api.build_list(*collected)
+        payload = api.build_list(collected)
         if args.json:
             sys.stdout.write(json.dumps(payload, indent=2) + "\n")
         else:
             _print_list(payload)
         return 0
-    detail = api.build_detail(args.agent_id, *collected)
+    detail = api.build_detail(args.agent_id, collected)
     if detail is None:
         sys.stderr.write("unknown agent id\n")
         return 2

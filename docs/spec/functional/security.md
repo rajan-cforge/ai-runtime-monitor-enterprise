@@ -91,8 +91,9 @@ status display never crashes the CLI on a permissions-broken token
 file; in that case the URL falls back to the token-less form.
 
 **Open paths (2026-12-01).** `DashboardHandler._check_auth` serves a path without a
-token only when it is an exact member of `dashboard_handler.OPEN_PATHS` (`/` and
-`/favicon.ico`). There is no suffix, prefix or pattern exemption, and a path under
+token only when it is an exact member of `dashboard_handler.OPEN_PATHS` (`/`,
+`/favicon.ico`, and the agent page's three data-free files: `/agents`, `/agents.js`,
+`/agents.css`). There is no suffix, prefix or pattern exemption, and a path under
 `/api/` is never open even if it were added to the set. Until this change, any path
 ending in `.html` skipped the token check. No route on `main` returned data that way,
 but only because `do_GET` rewrites prefix routes before the check. The two

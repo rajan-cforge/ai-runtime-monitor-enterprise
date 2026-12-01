@@ -57,6 +57,7 @@ except ImportError:
 # because the proxy resolves the patched attribute on every access.
 import sys
 
+from claude_monitoring.agents import api as agents_api
 from claude_monitoring.constants import (
     BROWSER_SERVICE_AGENT_MAP,
     TOOL_RISK_MAP,
@@ -94,7 +95,7 @@ _discovery_scan_state: dict = {
 _discovery_scan_state_lock = threading.Lock()
 
 
-OPEN_PATHS = frozenset({"/", "/favicon.ico"})
+OPEN_PATHS = frozenset({"/", "/favicon.ico", "/agents", "/agents.js", "/agents.css"})
 """Paths served without a token. Exact matches only: they carry no data."""
 
 
@@ -140,9 +141,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = parsed.path
         params = parse_qs(parsed.query)
         if path == "/agents" or path.startswith(("/agents.", "/api/agents")):
-            from claude_monitoring.agents import api as agents_api  # auth: dispatch calls _check_auth
-
-            return agents_api.dispatch(self, path, params)
+            return agents_api.dispatch(self, path, params)  # dispatch calls _check_auth for every path
 
         routes = {
             "/": self._serve_dashboard,
