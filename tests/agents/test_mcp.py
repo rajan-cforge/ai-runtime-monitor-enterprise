@@ -185,7 +185,9 @@ class TestSourcesPerAgent:
         )
         write_json(ctx.home / ".cursor/mcp.json", {"mcpServers": {"cbm": {"command": "c"}}})
         write_json(ctx.home / ".claude.json", {"mcpServers": {"cc": {"command": "c"}}})
-        assert [d.name for d in mcp.scan_definitions(agent("claude-desktop", "app"), ctx).definitions] == ["notes-server"]
+        assert [d.name for d in mcp.scan_definitions(agent("claude-desktop", "app"), ctx).definitions] == [
+            "notes-server"
+        ]
         assert [d.name for d in mcp.scan_definitions(agent("cursor", "app"), ctx).definitions] == ["cbm"]
         assert mcp.scan_definitions(agent("sculptor", "app"), ctx).applies is False
 
