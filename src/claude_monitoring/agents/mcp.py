@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -183,6 +184,7 @@ def _env(value: str) -> str:
     return value.split("=", 1)[0] + "=" + MARK if "=" in value else mask_text(value)
 
 
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _FOLLOWING = {
     "-H": _header,
     "--header": _header,
@@ -252,11 +254,38 @@ def _mark(value: str) -> str:
 def _positional(value: str) -> str:
     if "://" in value:
         return _redact_url(value)[1]
-    return MARK if _token_shaped(value) else mask_text(value)
+    if _token_shaped(value):
+        return MARK
+    masked = mask_text(value)
+    if masked != value and _ASSIGNMENT_RE.match(value):
+        # One NAME=value argument the masker found a secret in: the whole value goes,
+        # because the masker stops at a space and a quoted value can contain one.
+        return _env(value)
+    return masked
 
 
 def _digest(parts: list[Any]) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+
+
+def _redact_command(command: str, home: Path) -> str:
+    """A command string safe to hash and to show.
+
+    A command string can carry its own arguments (``env TOKEN=x npx ...``), so
+    it is parsed the way a shell would and each argument goes through
+    ``redact_args``: a quoted header is one argument and keeps only its name.
+    When the string cannot be parsed (an unbalanced quote) only the executable
+    is kept and the rest is replaced, because the position of a value in it
+    cannot be known.
+    """
+    try:
+        return " ".join(redact_args(shlex.split(command), home))
+    except ValueError:
+        words = command.split()
+        executable = words[0] if words else ""
+        if not executable or "'" in executable or '"' in executable:
+            return MARK
+        return f"{redact_args([executable], home)[0]} {MARK}"
 
 
 def _definition(
@@ -280,8 +309,7 @@ def _definition(
         return None
     raw_args = entry.get("args")
     args = [a for a in raw_args if isinstance(a, str)] if isinstance(raw_args, list) else []
-    # A command string can carry its own arguments ("env TOKEN=x npx ..."): mask it too.
-    shown_command = " ".join(redact_args(command.replace(str(home), "~").split(" "), home))
+    shown_command = _redact_command(command, home)
     shown_args = redact_args(args, home)
     return McpDefinition(
         name, agent_id, scope, source, "stdio", _digest(["stdio", shown_command, shown_args]),

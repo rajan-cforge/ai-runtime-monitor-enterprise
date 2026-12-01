@@ -367,6 +367,47 @@ class TestSecurityReviewFindings:
         assert defs(ctx, {"s": {"command": command.replace("PLANTED", "OTHERVAL")}})["s"].id == a.id
 
 
+class TestCommandStringIsParsedNotSplitOnSpaces:
+    """Ruling on PR #173: a quoted header in a command string is a secret in a known position."""
+
+    def test_quoted_header_is_one_argument_and_keeps_only_its_name(self, ctx):
+        d = defs(ctx, {"s": {"command": 'srv -H "Authorization: Bearer PLANTED-quoted-header-01"'}})["s"]
+        assert "PLANTED" not in json.dumps(d.to_dict()) + repr(d)
+        assert d.command == f"srv -H Authorization: {mcp.MARK}"
+        other = defs(ctx, {"s": {"command": 'srv -H "Authorization: Bearer OTHERVAL-quoted-header-01"'}})["s"]
+        assert other.id == d.id and d.masked_parts == 1
+
+    def test_quoted_name_value_is_masked(self, ctx):
+        d = defs(ctx, {"s": {"command": 'env "API_TOKEN=PLANTED quoted value 02" npx server'}})["s"]
+        assert "PLANTED" not in json.dumps(d.to_dict()) + repr(d)
+        assert "quoted value" not in json.dumps(d.to_dict())
+        assert d.command.startswith("env API_TOKEN=") and d.command.endswith("npx server")
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'srv -H "Authorization: Bearer PLANTED-unbalanced-03',
+            "srv --note 'PLANTED-unbalanced-04 and more",
+            'srv "PLANTED-unbalanced-05',
+        ],
+    )
+    def test_unbalanced_quotes_show_and_hash_the_executable_only(self, ctx, command):
+        d = defs(ctx, {"s": {"command": command}})["s"]
+        assert "PLANTED" not in json.dumps(d.to_dict()) + repr(d)
+        assert d.command == f"srv {mcp.MARK}" and d.masked_parts == 1
+        assert defs(ctx, {"s": {"command": 'srv "anything else'}})["s"].id == d.id
+
+    def test_unbalanced_quote_in_the_executable_itself_shows_nothing_of_it(self, ctx):
+        d = defs(ctx, {"s": {"command": '"PLANTED-exe-06 --token x'}})["s"]
+        assert "PLANTED" not in json.dumps(d.to_dict()) + repr(d)
+        assert d.command == mcp.MARK and d.masked_parts == 1
+
+    def test_plain_command_strings_are_unchanged(self, ctx):
+        assert defs(ctx, {"s": {"command": "npx -y @scope/server /srv/data"}})["s"].command == (
+            "npx -y @scope/server /srv/data"
+        )
+
+
 class TestGeneratedSecretsInMcpDefinitions:
     """200 seeded secrets in every argument, URL and command form the redaction claims to cover.
 
@@ -400,7 +441,16 @@ class TestGeneratedSecretsInMcpDefinitions:
         "https://mcp.example.com/v1?x=1&access_token={q}",
         "https://mcp.example.com/v1?session={q}",
     )
-    COMMAND_FORMS = ("env API_TOKEN={c} npx server", "srv --token {c}", "srv --api-key={c}", "srv -H Authorization:{c}")
+    COMMAND_FORMS = (
+        "env API_TOKEN={c} npx server",
+        "srv --token {c}",
+        "srv --api-key={c}",
+        "srv -H Authorization:{c}",
+        'srv -H "Authorization: Bearer {c}"',
+        "srv --header 'X-Api-Key: {c}' serve",
+        'env "API_TOKEN={c}" npx server',
+        'srv -H "Authorization: Bearer {c}',
+    )
 
     @staticmethod
     def _secrets(charset):

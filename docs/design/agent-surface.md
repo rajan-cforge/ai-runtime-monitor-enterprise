@@ -413,6 +413,20 @@ MCP servers       5 nodes · 3 configured · 2 runtime-only · 0 name collisions
 Readers           claude_code_settings ok · macos_grants unknown(TCC) · …
 ```
 
+### Manual check: hostile names (INV-B)
+
+```
+.venv/bin/python scripts/dev/agents_hostile_demo.py 9098
+```
+
+Serves `/agents` on a spare port against a temporary home with no real data. An AWS
+profile, an MCP server, a plugin, a project path and a settings rule are each named with
+an `<img onerror>` tag, a `<script>` tag, a `javascript:` URL and a 300-character string.
+It prints the URL and the path of the file holding the token. Every name must appear as
+plain text; a payload that ran would change the tab title to `XSS-RAN`. A directory name
+cannot contain `/`, so the project-path forms drop the closing-tag slash and split the
+long string over two directories.
+
 ## 6. What "credentials in reach" means
 
 A credential is **in reach** of an agent when a process of that agent could open it using
@@ -527,8 +541,10 @@ read: the Keychain service and account names for Claude Code's own login.
   a leading `/`), PEM private-key blocks, and values in a secret position (flag, `NAME=value`,
   header, user:password, URL userinfo and query). A new gap is fixed only if it leaks one of
   those shapes or fails a generated test; otherwise it is recorded here or as an issue.
-  Not masked: an MCP server's name; a quoted header inside a command string that is split
-  on spaces.
+  Not masked: an MCP server's name.
+  One override (ruling on PR #173): an MCP command string is parsed with a shell-aware
+  splitter, so a quoted header is one argument and keeps only its name; a string that
+  cannot be parsed shows its executable only.
 - **Stored commands contain unmasked secrets.** Masking happens when text is returned,
   not when it is stored: the database holds commands as observed, including 56 on this
   machine that contain a token or key id. Tracked for v0.3.0 (mask at write time).
