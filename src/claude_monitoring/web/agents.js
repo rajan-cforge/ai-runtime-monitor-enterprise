@@ -435,7 +435,9 @@
     var hash = window.location.hash || "#/";
     var request;
     if (hash.indexOf("#/agent/") === 0) {
-      request = api("/api/agents/" + encodeURIComponent(decodeURIComponent(hash.slice(8)))).then(renderAgent);
+      var agentId;
+      try { agentId = decodeURIComponent(hash.slice(8)); } catch (malformed) { notice("No such agent."); return; }
+      request = api("/api/agents/" + encodeURIComponent(agentId)).then(renderAgent);
     } else if (hash === "#/coverage") {
       request = api("/api/agents").then(renderCoverage);
     } else {

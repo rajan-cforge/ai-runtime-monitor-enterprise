@@ -29,6 +29,7 @@ dd { margin: 0; }
 footer { margin-top: 28px; color: var(--muted); font-size: 12px; }
 details { border: 1px solid var(--line); border-radius: 4px; margin: 6px 0; padding: 4px 10px; }
 summary { cursor: pointer; padding: 3px 0; }
+main { overflow-wrap: anywhere; }
 summary .path { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 6px 0; }
 .facts .k { color: var(--muted); }

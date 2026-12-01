@@ -245,6 +245,14 @@ class TestPageCannotExecuteData:
         assert "token=" not in js and "?token" not in js
         assert "Authorization" in js and "sessionStorage" in js
 
+    def test_malformed_hash_is_caught_and_reported_as_no_such_agent(self):
+        """decodeURIComponent throws on a hash like #/agent/%E0%A4%A; route() must not die on it."""
+        js = self._asset("agents.js")
+        assert js.count("decodeURIComponent(") == 1
+        guarded = re.search(r"try\s*\{[^}]*decodeURIComponent\([^}]*\}\s*catch\s*\([^)]*\)\s*\{([^}]*)\}", js)
+        assert guarded, "decodeURIComponent is not inside try/catch"
+        assert "No such agent." in guarded.group(1)
+
     def test_html_has_no_inline_script_style_or_handlers(self):
         html = self._asset("agents.html")
         assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, re.IGNORECASE)
