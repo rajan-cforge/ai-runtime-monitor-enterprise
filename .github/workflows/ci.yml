@@ -16,7 +16,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ruff
+      # Pinned: an unpinned linter lets CI fail on code no PR touched
+      # (ruff drift surfaced PLR0917 on four untouched functions, PR #165).
+      # Bump deliberately, together with the local dev environment.
+      - run: pip install ruff==0.15.17
       - run: ruff check src/ tests/
       - run: ruff format --check src/ tests/
       # Component 3 of the spec-driven-enforcement PR. AST-walker for
