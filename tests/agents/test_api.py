@@ -321,6 +321,13 @@ class TestThroughRealHandler:
         status, _, body = self._get(server + "/api/agents/claude-code", "good-token")
         assert status == 200 and json.loads(body)["id"] == "claude-code"
 
+    def test_html_suffix_cannot_bypass_auth(self, server):
+        """The handler exempts any path ending in .html; an API path must never inherit that."""
+        for path in ("/api/agents/claude-code.html", "/api/agents/x.html", "/api/agents/.html"):
+            status, _, body = self._get(server + path)
+            assert status == 401, path
+            assert b"schema_version" not in body
+
     def test_old_dashboard_and_other_routes_are_untouched(self, server):
         status, _, body = self._get(server + "/")
         assert status == 200 and b"<html" in body.lower()

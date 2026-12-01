@@ -192,7 +192,10 @@ def dispatch(handler: Any, path: str, params: dict[str, list[str]]) -> None:
         if path != "/api/agents" and not path.startswith("/api/agents/"):
             _send_json(handler, 404, {"error": "not found"})
             return
-        if not handler._check_auth(path, params):
+        # Always authenticate against the fixed route name. The handler exempts
+        # paths that end in ".html"; passing the request path would let
+        # /api/agents/<anything>.html through without a token.
+        if not handler._check_auth("/api/agents", params):
             _send_json(handler, 401, {"error": "unauthorized"})
             return
         collected = collect()
