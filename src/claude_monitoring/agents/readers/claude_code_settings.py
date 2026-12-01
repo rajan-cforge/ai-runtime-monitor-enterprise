@@ -63,6 +63,14 @@ _RULE_LISTS = (("allow", "allow_rule"), ("deny", "deny_rule"), ("ask", "ask_rule
 _MAX_LABEL = 300
 
 
+def _ignorable(key: str, top_level: bool) -> bool:
+    """A key that produces no finding: one the reader reads, a known non-permission key,
+    a ``$schema`` pointer, or a ``//`` comment key (a common way to comment JSON)."""
+    if key.startswith("//") or key == "$schema":
+        return True
+    return top_level and (key in _READ_TOP_LEVEL_KEYS or key in NON_PERMISSION_KEYS)
+
+
 def _label(value: object, home: Path | None = None) -> str:
     """Mask a string from a settings file and write the home directory as ``~``."""
     if not isinstance(value, str):
@@ -119,7 +127,7 @@ def _permission_findings(f: _File, perms: dict[str, Any], project_scope: bool) -
     out.append(f.finding("permission", "bypass_mode_disabled", Tri.YES if disabled else Tri.NO,
                          "bypassPermissions mode disabled" if disabled else "bypassPermissions mode not disabled",
                          "permissions.disableBypassPermissionsMode", heuristic=True))  # fmt: skip
-    for key in sorted(set(perms) - _KNOWN_PERMISSION_KEYS):
+    for key in sorted(k for k in perms if k not in _KNOWN_PERMISSION_KEYS and not _ignorable(str(k), top_level=False)):
         out.append(f.finding("permission", "unrecognised_permission_key", Tri.UNKNOWN, _label(str(key)),
                              f"permissions.{_label(str(key))}", reason="unrecognised key"))  # fmt: skip
     return out
@@ -170,7 +178,7 @@ def _top_level_findings(f: _File, data: dict[str, Any]) -> list[Finding]:
     if isinstance(env, dict):
         for name in sorted(str(k) for k in env):  # names only: values are never read
             out.append(f.finding("permission", "settings_env_var", Tri.YES, _label(name), "env"))
-    for name in sorted(str(k) for k in data if k not in _READ_TOP_LEVEL_KEYS and k not in NON_PERMISSION_KEYS):
+    for name in sorted(str(k) for k in data if not _ignorable(str(k), top_level=True)):
         out.append(f.finding("permission", "unrecognised_setting", Tri.UNKNOWN, _label(name), _label(name),
                              reason="unrecognised key"))  # fmt: skip
     return out

@@ -253,8 +253,25 @@ class TestPageCannotExecuteData:
 
     def test_page_shows_token_field_and_three_views(self):
         html = self._asset("agents.html")
-        for needle in ('id="token-form"', 'id="view-list"', 'id="view-agent"', 'id="view-coverage"', 'href="/legacy"'):
+        for needle in ('id="token-form"', 'id="view-list"', 'id="view-agent"', 'id="view-coverage"'):
             assert needle in html
+
+    def test_page_links_to_the_old_dashboard_at_root_not_legacy(self):
+        """The switch of / to the new page was cut from this build; the old dashboard stays at /."""
+        html = self._asset("agents.html")
+        assert 'href="/"' in html and "/legacy" not in html
+
+    def test_page_carries_the_registry_only_notice_in_the_ruled_words(self):
+        html = self._asset("agents.html")
+        assert "Vigil lists only agents in its registry. An AI app that is not in the registry is not shown." in html
+
+    def test_script_renders_the_day_3_fields(self):
+        js = self._asset("agents.js")
+        for field in ("summary", "credentials_touched", "permissions", "projects_not_shown", "notable", "masked_parts",
+                      "name_collision", "seen_at_runtime", "recent", "unattributed", "?scope="):  # fmt: skip
+            assert field in js, field
+        assert "servers differing only there share this node" in js
+        assert "same name, different command" in js
 
 
 class TestCli:
@@ -729,7 +746,8 @@ class TestActionsThroughTheApi:
         payload = api.build_list(acted)
         rows = {a["id"]: a for a in payload["agents"]}
         assert rows["claude-code"]["counts"]["credentials_touched"] == 2
-        assert rows["sculptor"]["counts"]["credentials_touched"] == 0
+        assert rows["sculptor"]["counts"]["credentials_touched"] is None  # no tool telemetry: unknown, not zero
+        assert rows["claude-desktop"]["counts"]["credentials_touched"] is None
         node = next(c for c in payload["credentials"] if c["label"] == "prod-admin")
         assert node["touched"] == {"state": "known-yes", "agents": ["claude-code"], "count": 1}
         untouched = next(c for c in payload["credentials"] if c["kind"] == "agent_auth_file")
@@ -737,6 +755,14 @@ class TestActionsThroughTheApi:
         assert payload["unattributed"] == {"file_events": 1, "reason": "filesystem-watcher rows carry no session id"}
         assert "touched" not in payload["status"] and "actions" not in payload["status"]
         assert len(json.dumps(payload)) < 24_000
+
+    def test_integrations_coverage_reason_reflects_what_was_read(self, acted, wired):
+        read = api.build_detail("claude-code", acted)["coverage"]["integrations"]
+        assert "was not read" not in (read["reason"] or "")
+        not_read = api.build_detail("claude-code", wired)["coverage"]["integrations"]
+        assert "was not read" in not_read["reason"]
+        cursor = api.build_detail("cursor", acted)["coverage"]["integrations"]
+        assert "no MCP telemetry for this agent" in cursor["reason"]
 
     def test_actions_coverage_counts_facts(self, acted):
         cov = api.build_detail("claude-code", acted)["coverage"]["actions"]

@@ -118,6 +118,13 @@ class TestUserScope:
         assert not _by(found, "unrecognised_setting")
         assert not [f for f in found if f.label in cosmetic or f.location in cosmetic]
 
+    def test_schema_and_comment_keys_are_not_findings(self, ctx, home):
+        _settings(home, {"$schema": "https://example/schema.json", "//": "a comment", "//allow_groups": ["x"],
+                         "permissions": {"//note": "x", "allow": []}, "realUnknown": 1})  # fmt: skip
+        found = R.read(make_agent(), ctx)
+        assert [f.label for f in _by(found, "unrecognised_setting")] == ["realUnknown"]
+        assert not _by(found, "unrecognised_permission_key")
+
     def test_non_permission_allowlist_holds_no_permission_like_name(self):
         risky = (
             "permission",

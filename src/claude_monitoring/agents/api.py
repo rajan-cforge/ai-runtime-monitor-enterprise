@@ -262,7 +262,18 @@ def _coverage(agent: Agent, state: RunState, c: Collected) -> dict[str, dict[str
         out["permissions"] = _level([], [], _READERS_DID_NOT_RUN)
     integ = [f for f in found if f.category == "integration"]
     scan = c.mcp.get(agent.id)
-    gap = _NOT_BUILT["mcp_runtime"] if scan and scan.applies else _NO_MCP_LOCATION
+    acts = _acts(agent, c)
+    runtime_state = Tri.UNKNOWN
+    if not (scan and scan.applies):
+        gap = _NO_MCP_LOCATION
+    elif c.actions is None:
+        gap = _NOT_BUILT["mcp_runtime"]
+    elif acts is not None and acts.mcp_calls:
+        gap, runtime_state = "", Tri.YES
+    elif acts is not None and acts.has_tool_telemetry:
+        gap = "no MCP call recorded in 7d"
+    else:
+        gap = "no MCP telemetry for this agent"
     # Facts, not rows: plugins, hooks, configured MCP servers, and the runtime side.
     kinds: dict[str, Tri] = {}
     reasons: list[str] = []
@@ -273,7 +284,7 @@ def _coverage(agent: Agent, state: RunState, c: Collected) -> dict[str, dict[str
             reasons.append(f.reason or "")
         else:
             kinds.setdefault(kind, Tri.YES)
-    out["integrations"] = _level([*kinds.values(), Tri.UNKNOWN], [*reasons, gap], gap)
+    out["integrations"] = _level([*kinds.values(), runtime_state], [*reasons, gap], gap or "nothing was read")
     out["actions"] = _actions_coverage(agent, c)
     return out
 
@@ -354,7 +365,10 @@ def _summary(agent: Agent, state: RunState, c: Collected) -> dict[str, Any]:
             "components": len(agent.components),
             "credentials_in_reach": sum(1 for f in edges if f.state is Tri.YES) if c.readers_ran else None,
             "credentials_reach_unknown": sum(1 for f in edges if f.state is Tri.UNKNOWN) if c.readers_ran else None,
-            "credentials_touched": len(_acts(agent, c).touched) if _acts(agent, c) is not None else None,
+            # Unknown, not zero, for an agent whose tool events Vigil does not see.
+            "credentials_touched": len(_acts(agent, c).touched)
+            if _acts(agent, c) is not None and _acts(agent, c).has_tool_telemetry
+            else None,
             "projects": len({f.scope for f in found if f.scope.startswith("project:")}),
             "notable": _notable_count(found),
             "plugins": sum(1 for f in found if f.key == "plugin" and f.state is Tri.YES),
