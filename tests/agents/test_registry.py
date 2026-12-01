@@ -30,13 +30,6 @@ class TestIdentityKey:
         assert len(aliases) == len(set(aliases))
         assert not slugs & set(aliases)
 
-    def test_id_survives_version_and_display_name_change(self, machine):
-        make_app(machine.applications, "Claude", "com.anthropic.claudefordesktop", "1.0.0")
-        first = _by_id(registry.discover_agents(machine))
-        make_app(machine.applications, "Claude Beta Renamed", "com.anthropic.claudefordesktop", "9.9.9")
-        second = _by_id(registry.discover_agents(machine))
-        assert "claude-desktop" in first and "claude-desktop" in second
-
     def test_alias_resolves_to_canonical_id(self, populated):
         agents = registry.discover_agents(populated)
         resolved = registry.resolve_agent_id("app:com.cluely.app", agents)
@@ -197,3 +190,72 @@ class TestWebAgentIds:
         agents = _by_id(registry.discover_agents(machine, c))
         assert set(agents) == {"web:claude-web", "web:ai-studio-b"}
         assert agents["web:claude-web"].name == "Claude Web"
+
+
+class TestReviewerFindingsRegistry:
+    """Regressions for the independent review of T1 (BLOCK, 2026-11-30)."""
+
+    def test_package_json_that_is_not_an_object_does_not_abort_discovery(self, populated):
+        (populated.brew / "lib/node_modules/openclaw/package.json").write_text('["not", "an", "object"]')
+        agents = _by_id(registry.discover_agents(populated))
+        assert "openclaw" in agents and "claude-code" in agents and "sculptor" in agents
+
+    def test_malformed_program_arguments_do_not_abort_discovery(self, populated):
+        import plistlib
+
+        bad = populated.home / "Library" / "LaunchAgents" / "com.example.bad.plist"
+        with open(bad, "wb") as fh:
+            plistlib.dump({"Label": "com.example.bad", "ProgramArguments": 7}, fh)
+        assert "claude-code" in _by_id(registry.discover_agents(populated))
+
+    def test_launch_agent_with_agent_path_as_data_argument_is_not_attached(self, populated):
+        data = str(populated.applications / "Cursor.app" / "Contents" / "Resources")
+        make_launch_agent(populated.home / "Library" / "LaunchAgents", "com.example.backup", ["/usr/bin/rsync", data])
+        cursor = _by_id(registry.discover_agents(populated))["cursor"]
+        assert not [c for c in cursor.components if c.kind == "launch_agent"]
+
+    def test_launch_agent_whose_program_is_inside_an_agent_is_attached_as_heuristic(self, populated):
+        program = str(populated.applications / "Sculptor.app" / "Contents" / "MacOS" / "sculptor-helper")
+        make_launch_agent(populated.home / "Library" / "LaunchAgents", "com.example.sculptor-helper", [program])
+        comps = [
+            c for c in _by_id(registry.discover_agents(populated))["sculptor"].components if c.kind == "launch_agent"
+        ]
+        assert [(c.name, c.join) for c in comps] == [("com.example.sculptor-helper", "heuristic")]
+
+    def test_claimed_label_without_any_install_is_not_reported_as_installed(self, machine):
+        make_launch_agent(machine.home / "Library" / "LaunchAgents", "com.ollama.ollama", ["/gone/ollama"])
+        ollama = _by_id(registry.discover_agents(machine))["ollama"]
+        assert ollama.installed.state is Tri.UNKNOWN and ollama.installed.reason
+
+    def test_id_is_stable_when_the_app_is_renamed_and_upgraded(self, machine):
+        import shutil
+
+        make_app(machine.applications, "Claude", "com.anthropic.claudefordesktop", "1.0.0")
+        before = [a.id for a in registry.discover_agents(machine)]
+        shutil.rmtree(machine.applications / "Claude.app")
+        make_app(machine.applications, "Claude Renamed", "com.anthropic.claudefordesktop", "9.9.9")
+        after = registry.discover_agents(machine)
+        assert before == [a.id for a in after] == ["claude-desktop"]
+        assert after[0].version == "9.9.9"
+
+    def test_web_ids_are_unique_and_never_empty(self, machine):
+        c = sqlite3.connect(":memory:")
+        c.execute("CREATE TABLE browser_sessions (id INTEGER PRIMARY KEY, service TEXT NOT NULL, visit_time TEXT)")
+        c.executemany(
+            "INSERT INTO browser_sessions (service, visit_time) VALUES (?, 'x')",
+            [("Claude.ai",), ("claude.ai",), ("<>",), ("!!",)],
+        )
+        ids = [a.id for a in registry.discover_agents(machine, c)]
+        assert ids == sorted(set(ids)) and "web:" not in ids
+        assert "web:claude.ai" in ids and "web:unnamed" in ids
+
+    def test_unreadable_scan_root_is_reported_not_silently_empty(self, machine):
+        import shutil
+
+        shutil.rmtree(machine.applications)
+        gaps = registry.discovery_gaps(machine)
+        assert any("Applications" in g for g in gaps)
+
+    def test_launchd_program_is_recorded_for_exact_labels_only(self, populated):
+        openclaw = _by_id(registry.discover_agents(populated))["openclaw"]
+        assert set(openclaw.launchd_programs) == {"ai.openclaw.gateway"}

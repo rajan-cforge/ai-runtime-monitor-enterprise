@@ -1,7 +1,8 @@
 """Shared value types for the agent surface (design note sections 1 to 3).
 
-Every type here is plain data. None of them has a free-form field that
-could carry a credential value: paths, names and labels only.
+Every type here is plain data: names, labels and paths. Names and labels
+are copied verbatim from plists and the database, so they are untrusted
+text. A consumer must render them as text, never as markup.
 """
 
 from __future__ import annotations
@@ -82,6 +83,8 @@ class Agent:
     anchors: tuple[str, ...] = ()
     """Absolute paths that identify this agent's processes. Not serialised."""
     session_agent_types: tuple[str, ...] = ()
+    launchd_programs: dict[str, str] = field(default_factory=dict)
+    """Label -> resolved program path, for LaunchAgents claimed by label. Not serialised."""
     no_process_reason: str | None = None
     """Why this agent can never be matched to a process, when it cannot."""
 

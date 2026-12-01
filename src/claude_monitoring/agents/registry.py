@@ -4,15 +4,17 @@ An agent's id is a slug from ``KNOWN_AGENTS``. It is never derived from a
 display name, a version or an install path. Agents found only by the
 generic sweep get a derived id (``launchd:<label>``) and ``known=False``.
 
-Discovery reads names and locations only: bundle identifiers, version
-strings, directory names, LaunchAgent labels and program paths. It never
-reads a LaunchAgent's environment block.
+Discovery uses names and locations only: bundle identifiers, version
+strings, directory names, LaunchAgent labels and program paths. A
+LaunchAgent plist is parsed whole, so its ``EnvironmentVariables`` block
+is in memory during the parse; no code here reads, copies or logs it.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import plistlib
 import re
 import sqlite3
@@ -25,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _INSTALLED = TriValue(Tri.YES)
 _VERSION_RE = re.compile(r"^\d+(\.\d+)+")
+_INTERPRETER_RE = re.compile(r"^(node|bun|deno|ruby|python)[\d.]*$")
 _AI_LABEL_WORDS = ("claude", "anthropic", "openai", "chatgpt", "codex", "copilot", "gemini", "ollama", "openclaw")
 
 
@@ -46,7 +49,11 @@ class DiscoveryContext:
         pattern = template.format(home=self.home, apps=self.applications, brew=self.brew)
         if not pattern.startswith("/"):
             return []
-        return sorted(str(p) for p in Path("/").glob(pattern[1:]))
+        try:
+            return sorted(str(p) for p in Path("/").glob(pattern[1:]))
+        except OSError as exc:
+            logger.warning("glob failed under %s: %s", Path(pattern).parts[1:2], type(exc).__name__)
+            return []
 
 
 def default_context() -> DiscoveryContext:
@@ -167,6 +174,7 @@ class _Draft:
     components: list[Component] = field(default_factory=list)
     anchors: list[str] = field(default_factory=list)
     versions: list[str] = field(default_factory=list)
+    launchd_programs: dict[str, str] = field(default_factory=dict)
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -188,7 +196,8 @@ def _path_version(path: Path) -> str | None:
     package_json = path / "package.json"
     try:
         if package_json.is_file():
-            version = json.loads(package_json.read_text()).get("version")
+            data = json.loads(package_json.read_text())
+            version = data.get("version") if isinstance(data, dict) else None
             if isinstance(version, str):
                 return version
     except (OSError, ValueError):
@@ -198,7 +207,7 @@ def _path_version(path: Path) -> str | None:
 
 def _scan_apps(ctx: DiscoveryContext, drafts: dict[str, _Draft], by_bundle: dict[str, RegistryEntry]) -> None:
     """Match app bundles to agents by bundle identifier. One bad bundle skips only itself."""
-    for app in sorted(ctx.applications.glob("*.app")):
+    for app in sorted(Path(p) for p in ctx.expand("{apps}/*.app")):
         try:
             info = _read_plist(app / "Contents" / "Info.plist")
         except Exception as exc:  # per-item isolation: a corrupt plist must not hide the rest
@@ -209,7 +218,7 @@ def _scan_apps(ctx: DiscoveryContext, drafts: dict[str, _Draft], by_bundle: dict
             continue
         draft = drafts.setdefault(entry.slug, _Draft(entry))
         draft.components.append(Component("app", app.name, tilde(str(app), ctx.home), JOIN_EXACT, "Info.plist"))
-        draft.anchors.append(str(app))
+        draft.anchors.append(os.path.realpath(app))
         version = info.get("CFBundleShortVersionString")
         if isinstance(version, str):
             draft.versions.append(version)
@@ -226,7 +235,7 @@ def _scan_paths(ctx: DiscoveryContext, drafts: dict[str, _Draft]) -> None:
         installs = [Path(p) for template in entry.paths for p in ctx.expand(template)]
         if installs:
             draft = drafts.setdefault(entry.slug, _Draft(entry))
-            draft.anchors.extend(str(p) for p in installs)
+            draft.anchors.extend(os.path.realpath(p) for p in installs)
             draft.versions.extend(v for v in (_path_version(p) for p in installs) if v)
             newest = max(installs, key=lambda p: _version_key(_path_version(p) or "0"))
             draft.components.append(
@@ -235,7 +244,7 @@ def _scan_paths(ctx: DiscoveryContext, drafts: dict[str, _Draft]) -> None:
         for template in entry.helper_paths:
             for helper in ctx.expand(template):
                 draft = drafts.setdefault(entry.slug, _Draft(entry))
-                draft.anchors.append(helper)
+                draft.anchors.append(os.path.realpath(helper))
                 draft.components.append(
                     Component("helper", Path(helper).name, tilde(helper, ctx.home), JOIN_EXACT, "helper path")
                 )
@@ -248,49 +257,71 @@ def _scan_paths(ctx: DiscoveryContext, drafts: dict[str, _Draft]) -> None:
                         "extension", f"Chrome profile: {profile}", tilde(ext_dir, ctx.home), JOIN_EXACT, "extension id"
                     )
                 )
-                for child in sorted(Path(ext_dir).iterdir()):
-                    if _VERSION_RE.match(child.name):
-                        draft.versions.append(child.name.split("_")[0])
+                for child in ctx.expand(ext_dir.replace("{", "{{").replace("}", "}}") + "/*"):
+                    if _VERSION_RE.match(Path(child).name):
+                        draft.versions.append(Path(child).name.split("_")[0])
+
+
+def _launch_program(data: dict) -> tuple[str, str]:
+    """Return (program, path that identifies the job) from a LaunchAgent plist.
+
+    The identifying path is the program itself, or the script when the
+    program is a generic interpreter. Other arguments are data and are ignored.
+    """
+    raw = data.get("ProgramArguments")
+    args = [a for a in raw if isinstance(a, str)] if isinstance(raw, list) else []
+    program = args[0] if args else str(data.get("Program") or "")
+    identity = program
+    if program and _INTERPRETER_RE.match(Path(program).name):
+        script = next((a for a in args[1:] if not a.startswith("-")), "")
+        identity = script if script.startswith("/") else ""
+    return program, identity
 
 
 def _scan_launch_agents(ctx: DiscoveryContext, drafts: dict[str, _Draft]) -> list[Agent]:
-    """Attach claimed LaunchAgents to their agent; return unknown AI-looking ones.
+    """Attach LaunchAgents to their agent; return unregistered AI-looking ones.
 
-    Only ``Label`` and the program path are read. ``EnvironmentVariables`` is never touched.
+    A label listed in the registry is an exact join. A job attached only
+    because its program lies inside an agent's install is heuristic.
     """
     by_label = {label: e for e in KNOWN_AGENTS for label in e.launchd_labels}
     unknown: list[Agent] = []
-    for directory in ctx.launch_agent_dirs:
-        for plist_path in sorted(directory.glob("*.plist")):
-            try:
-                data = _read_plist(plist_path)
-            except Exception as exc:  # per-item isolation
-                logger.warning("skipping %s: %s", plist_path.name, type(exc).__name__)
-                continue
+    plists = [Path(p) for d in ctx.launch_agent_dirs for p in ctx.expand(str(d).replace("{", "{{") + "/*.plist")]
+    for plist_path in plists:
+        try:
+            data = _read_plist(plist_path)
             label = str(data.get("Label") or plist_path.stem)
-            program = [str(a) for a in (data.get("ProgramArguments") or [data.get("Program") or ""])]
-            shown_path = tilde(str(plist_path), ctx.home)
-            entry = by_label.get(label)
-            if entry is None:
-                for draft in drafts.values():
-                    if any(arg == anc or arg.startswith(anc + "/") for arg in program for anc in draft.anchors):
-                        entry = draft.entry
-                        break
-            if entry is not None:
-                draft = drafts.setdefault(entry.slug, _Draft(entry))
-                draft.components.append(Component("launch_agent", label, shown_path, JOIN_EXACT, "LaunchAgent plist"))
-            elif any(word in label.lower() for word in _AI_LABEL_WORDS):
-                unknown.append(
-                    Agent(
-                        id=f"launchd:{label}",
-                        name=label,
-                        kind="service",
-                        known=False,
-                        installed=_INSTALLED,
-                        components=[Component("launch_agent", label, shown_path, JOIN_HEURISTIC, "label keyword")],
-                        no_process_reason="unregistered LaunchAgent: no executable anchor",
-                    )
+            program, identity = _launch_program(data)
+        except Exception as exc:  # per-item isolation: one bad plist skips only itself
+            logger.warning("skipping %s: %s", plist_path.name, type(exc).__name__)
+            continue
+        shown_path = tilde(str(plist_path), ctx.home)
+        entry = by_label.get(label)
+        if entry is not None:
+            draft = drafts.setdefault(entry.slug, _Draft(entry))
+            draft.components.append(Component("launch_agent", label, shown_path, JOIN_EXACT, "LaunchAgent label"))
+            if program:
+                draft.launchd_programs[label] = os.path.realpath(program)
+            continue
+        real = os.path.realpath(identity) if identity else ""
+        owners = [(anc, d) for d in drafts.values() for anc in d.anchors if real == anc or real.startswith(anc + "/")]
+        if owners:
+            owner = max(owners, key=lambda pair: len(pair[0]))[1]
+            owner.components.append(
+                Component("launch_agent", label, shown_path, JOIN_HEURISTIC, "program path inside the agent's install")
+            )
+        elif any(word in label.lower() for word in _AI_LABEL_WORDS):
+            unknown.append(
+                Agent(
+                    id=f"launchd:{label}",
+                    name=label,
+                    kind="service",
+                    known=False,
+                    installed=_INSTALLED,
+                    components=[Component("launch_agent", label, shown_path, JOIN_HEURISTIC, "label keyword")],
+                    no_process_reason="unregistered LaunchAgent: no executable anchor",
                 )
+            )
     return unknown
 
 
@@ -308,19 +339,33 @@ def _add_asset_components(conn: sqlite3.Connection, drafts: dict[str, _Draft], c
 
 def _web_agents(conn: sqlite3.Connection) -> list[Agent]:
     """One agent per AI site seen in a browser. Nothing is installed, so inventory is unknown."""
-    rows = conn.execute("SELECT DISTINCT service FROM browser_sessions WHERE service != '' ORDER BY service").fetchall()
+    rows = conn.execute("SELECT DISTINCT service FROM browser_sessions ORDER BY service").fetchall()
     reason = "no installed artefact: seen as browser activity only"
-    return [
-        Agent(
-            id="web:" + re.sub(r"[^a-z0-9.]+", "-", str(row[0]).lower()).strip("-"),
-            name=str(row[0]),
-            kind="web",
-            known=True,
-            installed=TriValue(Tri.UNKNOWN, reason),
-            no_process_reason="runs inside the browser process",
+    by_id: dict[str, Agent] = {}
+    for row in rows:
+        name = str(row[0])
+        slug = re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-.") or "unnamed"
+        by_id.setdefault(
+            f"web:{slug}",
+            Agent(
+                id=f"web:{slug}",
+                name=name,
+                kind="web",
+                known=True,
+                installed=TriValue(Tri.UNKNOWN, reason),
+                no_process_reason="runs inside the browser process",
+            ),
         )
-        for row in rows
-    ]
+    return list(by_id.values())
+
+
+def discovery_gaps(ctx: DiscoveryContext) -> list[str]:
+    """Scan roots that could not be read. An agent missing from the list is not proof of absence."""
+    gaps = []
+    for label, root in (("Applications folder", ctx.applications), ("home folder", ctx.home)):
+        if not os.access(root, os.R_OK | os.X_OK):
+            gaps.append(f"{label} could not be read")
+    return gaps
 
 
 def discover_agents(ctx: DiscoveryContext, conn: sqlite3.Connection | None = None) -> list[Agent]:
@@ -349,12 +394,15 @@ def discover_agents(ctx: DiscoveryContext, conn: sqlite3.Connection | None = Non
                 name=entry.name,
                 kind=entry.kind,
                 known=True,
-                installed=_INSTALLED,
+                installed=_INSTALLED
+                if draft.anchors or any(c.kind == "extension" for c in draft.components)
+                else TriValue(Tri.UNKNOWN, "a LaunchAgent plist exists but no install was found"),
                 aliases=entry.aliases,
                 version=_highest(draft.versions),
                 components=draft.components,
                 anchors=tuple(dict.fromkeys(draft.anchors)),
                 session_agent_types=entry.session_agent_types,
+                launchd_programs=dict(draft.launchd_programs),
                 no_process_reason="runs inside the browser process" if entry.kind == "extension" else None,
             )
         )

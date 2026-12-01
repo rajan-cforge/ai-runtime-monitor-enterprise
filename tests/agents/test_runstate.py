@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from claude_monitoring.agents import registry, runstate
-from claude_monitoring.agents.model import Tri
 from claude_monitoring.agents.runstate import ProcessInfo
 
 
@@ -13,7 +12,7 @@ def _p(pid, exe, name="", ppid=1, cmdline=()):
 
 def _states(populated, procs, self_pid=999_999):
     agents = registry.discover_agents(populated)
-    return runstate.compute_run_states(agents, procs, populated, self_pid=self_pid)
+    return runstate.compute_run_states(agents, procs, populated, self_pid=self_pid, launchd_pids={})
 
 
 class TestExactJoin:
@@ -76,17 +75,12 @@ class TestTriState:
     def test_failed_sweep_is_unknown_with_reason_for_every_agent(self, populated):
         agents = registry.discover_agents(populated)
         states = runstate.compute_run_states(agents, None, populated, self_pid=1)
-        assert states and all(s.state == "unknown" and s.reason for s in states.values())
+        assert set(states) == {a.id for a in agents}
+        assert all(s.state == "unknown" and s.reason for s in states.values())
 
     def test_agent_without_process_anchor_is_unknown_not_blank(self, populated):
         rs = _states(populated, [])["claude-in-chrome"]
         assert rs.state == "unknown" and rs.reason
-
-    def test_every_agent_gets_a_state(self, populated):
-        agents = registry.discover_agents(populated)
-        states = runstate.compute_run_states(agents, [], populated, self_pid=1)
-        assert set(states) == {a.id for a in agents}
-        assert all(s.tri in (Tri.YES, Tri.NO, Tri.UNKNOWN) for s in states.values())
 
 
 class TestSelfExclusion:
@@ -105,15 +99,11 @@ class TestSelfExclusion:
 
 
 class TestSnapshot:
-    def test_live_snapshot_returns_process_infos_or_none(self):
-        procs = runstate.snapshot_processes()
-        assert procs is None or all(isinstance(p, ProcessInfo) for p in procs)
-
     def test_argument_list_is_not_serialised(self, populated):
         exe = str(populated.home / ".local/share/claude/versions/2.1.333")
         procs = [_p(90, exe, name="2.1.333", cmdline=(exe, "--token", "PLANTED-ARGV-SECRET-77"))]
         rs = _states(populated, procs)["claude-code"]
-        assert "PLANTED-ARGV-SECRET-77" not in repr(rs.to_dict())
+        assert "PLANTED-ARGV-SECRET-77" not in repr(rs.to_dict(populated.home)) + repr(procs)
 
 
 class TestLaunchdJoin:
@@ -133,10 +123,10 @@ class TestLaunchdJoin:
         assert rs.state == "running" and rs.join == "exact"
         assert [(p.pid, p.via) for p in rs.processes] == [(38434, "launchd")]
 
-    def test_without_launchd_data_the_hidden_process_is_not_guessed(self, populated):
+    def test_without_launchd_data_the_hidden_process_is_unknown_not_guessed(self, populated):
         agents = registry.discover_agents(populated)
         states = runstate.compute_run_states(agents, self._gateway(populated), populated, self_pid=999_999)
-        assert states["openclaw"].state == "not-running"
+        assert states["openclaw"].state == "unknown"
 
     def test_launchd_pid_for_an_unclaimed_label_is_ignored(self, populated):
         agents = registry.discover_agents(populated)
@@ -149,13 +139,113 @@ class TestLaunchdJoin:
         )
         assert all(s.state != "running" for s in states.values())
 
-    def test_stale_launchd_pid_not_in_process_table_is_ignored(self, populated):
+    def test_parse_launchctl_list_output(self):
+        text = "PID\tStatus\tLabel\n38434\t1\tai.openclaw.gateway\n-\t0\tcom.ollama.ollama\nbad line\n"
+        assert runstate.parse_launchctl_list(text) == {"ai.openclaw.gateway": 38434}
+
+
+class TestReviewerFindingsRunState:
+    """Regressions for the independent review of T1 (BLOCK, 2026-11-30)."""
+
+    def _claude(self, populated):
+        return str(populated.home / ".local/share/claude/versions/2.1.333")
+
+    def test_unreadable_same_user_process_makes_unmatched_agents_unknown(self, populated):
+        procs = [_p(10, self._claude(populated), name="2.1.333"), ProcessInfo(11, 1, "mystery", "", ())]
+        states = _states(populated, procs)
+        assert states["claude-code"].state == "running"
+        assert states["sculptor"].state == "unknown" and "could not be read" in states["sculptor"].reason
+
+    def test_unreadable_other_user_process_does_not_force_unknown(self, populated):
+        procs = [ProcessInfo(0, 0, "kernel_task", "", (), same_user=False)]
+        assert _states(populated, procs)["sculptor"].state == "not-running"
+
+    def test_empty_exe_falls_back_to_absolute_argv0_as_heuristic(self, populated):
+        argv0 = str(populated.applications / "Sculptor.app/Contents/MacOS/Sculptor")
+        rs = _states(populated, [ProcessInfo(12, 1, "Sculptor", "", (argv0,))])["sculptor"]
+        assert rs.state == "running" and rs.join == "heuristic"
+        assert [(p.pid, p.via) for p in rs.processes] == [(12, "argv0")]
+
+    def test_empty_exe_with_unrelated_argv0_is_readable_enough(self, populated):
+        procs = [ProcessInfo(13, 1, "cagent", "", ("/Applications/Docker.app/Contents/Resources/bin/cagent",))]
+        assert _states(populated, procs)["sculptor"].state == "not-running"
+
+    def test_interpreter_with_agent_path_as_data_argument_is_not_attributed(self, populated):
+        py = "/usr/bin/python3"
+        data = str(populated.applications / "Cursor.app/Contents/Resources/app.asar")
+        states = _states(populated, [_p(14, py, cmdline=(py, "/tmp/x.py", data))])
+        assert states["cursor"].state == "not-running"
+
+    def test_flags_before_the_script_are_skipped(self, populated):
+        node = str(populated.brew / "bin/node")
+        script = str(populated.brew / "lib/node_modules/openclaw/dist/index.js")
+        procs = [_p(15, node, name="node", cmdline=(node, "--no-warnings", script, "/tmp/data"))]
+        assert _states(populated, procs)["openclaw"].state == "running"
+
+    def test_versioned_interpreter_name_is_recognised(self, populated):
+        py = "/opt/x/bin/python3.12"
+        script = str(populated.brew / "lib/node_modules/openclaw/tool.py")
+        assert _states(populated, [_p(16, py, cmdline=(py, script))])["openclaw"].state == "running"
+
+    def test_symlinked_launcher_resolves_to_the_install(self, populated):
+        node = str(populated.brew / "bin/node")
+        target = populated.brew / "lib/node_modules/@openai/codex/bin/codex.js"
+        target.parent.mkdir(parents=True)
+        target.write_text("")
+        link = populated.brew / "bin" / "codex"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        rs = _states(populated, [_p(17, node, name="node", cmdline=(node, str(link)))])["codex-cli"]
+        assert rs.state == "running" and rs.processes[0].via == "script"
+
+    def test_vigil_process_spawned_by_an_agent_is_not_agent_activity(self, populated):
+        py = "/usr/bin/python3"
+        procs = [
+            _p(20, self._claude(populated), name="2.1.333"),
+            _p(21, py, ppid=20, cmdline=(py, "-m", "claude_monitoring.monitor", "--status")),
+            _p(22, "/usr/bin/sqlite3", ppid=21),
+            _p(23, "/opt/x/bin/python3.12", ppid=20, cmdline=("/opt/x/bin/python3.12", "/v/bin/ai-monitor", "agents")),
+        ]
+        rs = _states(populated, procs)["claude-code"]
+        assert [p.pid for p in rs.processes] == [20]
+
+    def test_standalone_vigil_daemon_is_never_attributed(self, populated):
+        py = "/usr/bin/python3"
+        states = _states(populated, [_p(30, py, cmdline=(py, "-m", "claude_monitoring.monitor", "--start"))])
+        assert all(s.state != "running" for s in states.values())
+
+    def test_missing_launchd_data_is_unknown_for_a_service_agent(self, populated):
+        agents = registry.discover_agents(populated)
+        states = runstate.compute_run_states(agents, [], populated, self_pid=999_999, launchd_pids=None)
+        assert states["openclaw"].state == "unknown" and "launchd" in states["openclaw"].reason
+        assert states["sculptor"].state == "not-running"
+
+    def test_launchd_pid_missing_from_snapshot_is_unknown(self, populated):
         agents = registry.discover_agents(populated)
         states = runstate.compute_run_states(
             agents, [], populated, self_pid=999_999, launchd_pids={"ai.openclaw.gateway": 5}
         )
+        assert states["openclaw"].state == "unknown" and states["openclaw"].reason
+
+    def test_recycled_launchd_pid_running_another_program_is_unknown(self, populated):
+        agents = registry.discover_agents(populated)
+        procs = [_p(38434, "/usr/bin/rsync")]
+        states = runstate.compute_run_states(
+            agents, procs, populated, self_pid=999_999, launchd_pids={"ai.openclaw.gateway": 38434}
+        )
+        assert states["openclaw"].state == "unknown" and "program" in states["openclaw"].reason
+
+    def test_launchd_says_no_pid_is_not_running(self, populated):
+        agents = registry.discover_agents(populated)
+        states = runstate.compute_run_states(agents, [], populated, self_pid=999_999, launchd_pids={})
         assert states["openclaw"].state == "not-running"
 
-    def test_parse_launchctl_list_output(self):
-        text = "PID\tStatus\tLabel\n38434\t1\tai.openclaw.gateway\n-\t0\tcom.ollama.ollama\nbad line\n"
-        assert runstate.parse_launchctl_list(text) == {"ai.openclaw.gateway": 38434}
+    def test_argument_list_is_not_in_process_repr(self):
+        proc = ProcessInfo(1, 0, "x", "/bin/x", ("/bin/x", "--token", "PLANTED-REPR-SECRET"))
+        assert "PLANTED-REPR-SECRET" not in repr(proc)
+
+    def test_live_snapshot_on_this_machine_contains_this_process(self):
+        import os
+
+        procs = runstate.snapshot_processes()
+        assert procs is not None and os.getpid() in {p.pid for p in procs}
