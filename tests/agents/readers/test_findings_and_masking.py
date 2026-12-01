@@ -206,3 +206,87 @@ class TestMasking:
 
     def test_non_string_input_is_empty(self):
         assert masking.mask_text(None) == ""
+
+
+class TestGeneratedSecrets:
+    """200 seeded random secrets in every supported form. No run of 8 characters may survive.
+
+    A test that only looked for the whole secret would have passed the
+    regression that returned the tail of one (commit 155fcc5).
+    """
+
+    FULL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,}{:/+=_-.@%~"
+    QUOTED_FORMS = (
+        'tool --password="{s}" run',
+        "tool --token '{s}' run",
+        'DB_PASSWORD="{s}" ./run',
+        "export API_KEY='{s}'",
+        '{{"token": "{s}", "x": 1}}',
+        "{{'client_secret': '{s}'}}",
+        'password: "{s}"',
+        "secret:   '{s}'",
+        "vault write x password '{s}'",
+        'curl -H "Authorization: Bearer {s}" https://x',
+        "curl --user 'admin:{s}' https://x",
+    )
+    UNQUOTED_FORMS = (
+        "tool --password={s} run",
+        "tool --token {s} run",
+        "tool --api-key={s}",
+        "DB_PASSWORD={s} ./run",
+        "aws configure set aws_secret_access_key {s}",
+        "tool set api_key {s} --flag",
+        "password: {s}",
+        "AUTH_TOKEN {s}",
+        "curl -H Authorization:{s} https://x",
+        "curl -u user:{s} https://x",
+        "https://user:{u}@host.example/path",
+        "https://host.example/p?api_key={q}&x=1",
+        "https://host.example/p?x=1&access_token={q}",
+    )
+
+    @staticmethod
+    def _secrets():
+        import random
+
+        rng = random.Random(20261201)
+        out = []
+        for _ in range(200):
+            length = rng.randint(12, 48)
+            out.append("".join(rng.choice(TestGeneratedSecrets.FULL) for _ in range(length)))
+        return out
+
+    @staticmethod
+    def _survivors(secret: str, masked: str) -> str | None:
+        for i in range(len(secret) - 7):
+            if secret[i : i + 8] in masked:
+                return secret[i : i + 8]
+        return None
+
+    def test_quoted_forms_full_charset(self):
+        failures = []
+        for secret in self._secrets():
+            for form in self.QUOTED_FORMS:
+                quote = "'" if "'{s}'" in form or ":{s}'" in form else '"'
+                value = secret.replace(quote, "")
+                masked = masking.mask_text(form.format(s=value))
+                if self._survivors(value, masked):
+                    failures.append(form)
+        assert not failures, f"{len(failures)} leaks; forms: {sorted(set(failures))}"
+
+    def test_unquoted_forms(self):
+        """Unquoted values exclude whitespace and ; & | ) which end a value for the shell itself."""
+        failures = []
+        for secret in self._secrets():
+            value = secret  # the charset has no whitespace and none of ; & | )
+            userinfo = "".join(c for c in value if c not in "/@:")
+            query = "".join(c for c in value if c not in "&#")
+            for form in self.UNQUOTED_FORMS:
+                text = form.format(s=value, u=userinfo, q=query)
+                planted = userinfo if "{u}" in form else query if "{q}" in form else value
+                if len(planted) >= 8 and self._survivors(planted, masking.mask_text(text)):
+                    failures.append(form)
+        assert not failures, f"{len(failures)} leaks; forms: {sorted(set(failures))}"
+
+    def test_the_generator_is_deterministic(self):
+        assert self._secrets() == self._secrets() and len(set(self._secrets())) == 200

@@ -505,7 +505,13 @@ read: the Keychain service and account names for Claude Code's own login.
   never changes `reach`.
 - **Outside both controls.** MCP servers and hooks started by Claude Code run outside
   its deny rules and its sandbox. Their reach is the unsandboxed rule of §6.
-- **Command masking** misses a secret passed positionally or under an innocuous name.
+- **Command masking** misses a secret passed positionally with no recognisable shape, or
+  under a name that does not look like a secret. An unquoted value ends at `;`, `&`, `|`
+  or `)`, which end it for the shell too. Masking is applied only to text about to be
+  returned, never to the whole table.
+- **Stored commands contain unmasked secrets.** Masking happens when text is returned,
+  not when it is stored: the database holds commands as observed, including 56 on this
+  machine that contain a token or key id. Tracked for v0.3.0 (mask at write time).
 
 ## Derived during implementation (needs ratification)
 

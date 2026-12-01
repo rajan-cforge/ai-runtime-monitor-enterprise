@@ -42,7 +42,23 @@ _KNOWN_PERMISSION_KEYS = frozenset(
 _READ_TOP_LEVEL_KEYS = frozenset(
     {"permissions", "sandbox", "enabledPlugins", "hooks", "env", "skipDangerousModePermissionPrompt"}
 )
-"""Top-level keys this reader reads. Any other key is reported as unrecognised, not ignored."""
+"""Top-level keys this reader reads and reports."""
+NON_PERMISSION_KEYS = frozenset(
+    {
+        "theme",
+        "tui",
+        "verbose",
+        "model",
+        "advisorModel",
+        "alwaysThinkingEnabled",
+        "agentPushNotifEnabled",
+        "skipWorkflowUsageWarning",
+        "outputStyle",
+        "cleanupPeriodDays",
+    }
+)
+"""Keys known to have no bearing on what the agent may do. They are read and produce no
+finding. Any key outside both sets is reported as unknown(unrecognised key), never ignored."""
 _RULE_LISTS = (("allow", "allow_rule"), ("deny", "deny_rule"), ("ask", "ask_rule"))
 _MAX_LABEL = 300
 
@@ -154,7 +170,7 @@ def _top_level_findings(f: _File, data: dict[str, Any]) -> list[Finding]:
     if isinstance(env, dict):
         for name in sorted(str(k) for k in env):  # names only: values are never read
             out.append(f.finding("permission", "settings_env_var", Tri.YES, _label(name), "env"))
-    for name in sorted(str(k) for k in data if k not in _READ_TOP_LEVEL_KEYS):
+    for name in sorted(str(k) for k in data if k not in _READ_TOP_LEVEL_KEYS and k not in NON_PERMISSION_KEYS):
         out.append(f.finding("permission", "unrecognised_setting", Tri.UNKNOWN, _label(name), _label(name),
                              reason="unrecognised key"))  # fmt: skip
     return out

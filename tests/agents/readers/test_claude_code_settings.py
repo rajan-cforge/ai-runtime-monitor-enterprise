@@ -104,10 +104,36 @@ class TestUserScope:
         assert _by(R.read(make_agent(), ctx), "sandbox_credentials")[0].state is Tri.NO
 
     def test_unrecognised_top_level_keys_are_unknown_not_ignored(self, ctx, home):
-        _settings(home, {"theme": "dark", "advisorModel": "x", "permissions": {}, "hooks": {}})
+        _settings(home, {"futureSetting": 1, "allowEverything": True, "permissions": {}, "hooks": {}})
         unk = _by(R.read(make_agent(), ctx), "unrecognised_setting")
-        assert sorted(f.label for f in unk) == ["advisorModel", "theme"]
+        assert sorted(f.label for f in unk) == ["allowEverything", "futureSetting"]
         assert all(f.state is Tri.UNKNOWN and f.reason == "unrecognised key" for f in unk)
+
+    def test_known_non_permission_keys_produce_no_finding(self, ctx, home):
+        cosmetic = {"theme": "dark", "tui": {}, "verbose": True, "model": "x", "advisorModel": "y",
+                    "alwaysThinkingEnabled": True, "agentPushNotifEnabled": False,
+                    "skipWorkflowUsageWarning": True}  # fmt: skip
+        _settings(home, cosmetic)
+        found = R.read(make_agent(), ctx)
+        assert not _by(found, "unrecognised_setting")
+        assert not [f for f in found if f.label in cosmetic or f.location in cosmetic]
+
+    def test_non_permission_allowlist_holds_no_permission_like_name(self):
+        risky = (
+            "permission",
+            "bypass",
+            "sandbox",
+            "allow",
+            "deny",
+            "hook",
+            "mcp",
+            "plugin",
+            "env",
+            "dangerous",
+            "auth",
+        )
+        for key in ccs.NON_PERMISSION_KEYS:
+            assert not any(word in key.lower() for word in risky), key
 
     def test_skip_dangerous_mode_prompt_is_reported(self, ctx, home):
         _settings(home, {"skipDangerousModePermissionPrompt": True})

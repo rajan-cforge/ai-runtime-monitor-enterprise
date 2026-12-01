@@ -31,9 +31,9 @@ _VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"'&;|)]+)"
 
 _FLAG_RE = re.compile(rf"(?<![\w-])(--?{_SECRET_NAME})(=|\s+)({_VALUE})", re.IGNORECASE)
 _ASSIGN_RE = re.compile(rf"([\"']?\b{_SECRET_NAME}[\"']?)(\s*[:=]\s*)({_VALUE})", re.IGNORECASE)
-_SPACED_RE = re.compile(rf"(?<![\w.-])({_SECRET_NAME_END})([ \t]+)(?![-=:])({_VALUE})", re.IGNORECASE)
+_SPACED_RE = re.compile(rf"(?<![\w.-])({_SECRET_NAME_END})([ \t]+)(?![=:])({_VALUE})", re.IGNORECASE)
 _ENV_SPACED_RE = re.compile(
-    rf"(?<![\w.-])([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL)[A-Z0-9_]*)([ \t]+)(?![-=:])({_VALUE})"
+    rf"(?<![\w.-])([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL)[A-Z0-9_]*)([ \t]+)(?![=:])({_VALUE})"
 )
 """An upper-case variable name containing a secret word, then whitespace, then a value."""
 _AUTH_HEADER_RE = re.compile(r"(Authorization\s*:\s*)(?:(Bearer|Basic|Token)\s+)?([^\s\"']+)", re.IGNORECASE)
