@@ -519,3 +519,34 @@ class TestRecencyUTCConversionIsDSTIndependent:
         result = dashboard_session_explorer.enrich_session_row(conn, row)
         assert result["recency_seconds"] == 90000
         assert result["recency_warn"] is True
+
+
+class TestRecencyUnparseableTimestampFailsClosed:
+    """A timestamp that does not match the stored UTC format must yield
+    the "no capture" shape, never a guessed epoch and never an exception.
+    Covers the except-arms next to the timegm conversion at both call sites."""
+
+    _NO_CAPTURE = {"last_capture_ts": None, "recency_seconds": None, "recency_warn": False}
+
+    def test_api_calls_path_malformed_timestamp(self, conn):
+        from claude_monitoring import dashboard_session_explorer
+
+        conn.execute(
+            """INSERT INTO api_calls
+               (timestamp, session_id, endpoint_path, destination_service,
+                input_tokens, output_tokens, destination_host, http_method,
+                http_status, source)
+               VALUES ('not-a-timestamp', 'bad-ts', '/v1/messages', 'anthropic',
+                       0, 0, 'api.anthropic.com', 'POST', 200, 'proxy')"""
+        )
+        assert dashboard_session_explorer.compute_session_recency(conn, "bad-ts") == self._NO_CAPTURE
+
+    def test_last_activity_path_malformed_timestamp(self):
+        from claude_monitoring import dashboard_session_explorer
+
+        assert dashboard_session_explorer._recency_from_last_activity("2026-13-45 nope") == self._NO_CAPTURE
+
+    def test_last_activity_path_missing_timestamp(self):
+        from claude_monitoring import dashboard_session_explorer
+
+        assert dashboard_session_explorer._recency_from_last_activity(None) == self._NO_CAPTURE
