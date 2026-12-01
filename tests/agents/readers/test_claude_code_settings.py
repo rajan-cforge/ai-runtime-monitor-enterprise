@@ -89,13 +89,46 @@ class TestUserScope:
 
     def test_sandbox_findings(self, ctx, home):
         _settings(home, {"sandbox": {"enabled": True, "filesystem": {"denyRead": ["~/.aws", "~/.ssh"]},
-                                     "credentials": {"MY_CRED": SECRETS["sandbox_cred_value"]}}})  # fmt: skip
+                                     "credentials": {"MY_CRED": SECRETS["sandbox_cred_value"],
+                                                     "files": [SECRETS["sandbox_cred_value"]]}}})  # fmt: skip
         found = R.read(make_agent(), ctx)
         assert _by(found, "sandbox_enabled")[0].state is Tri.YES
         assert sorted(f.label for f in _by(found, "sandbox_deny_read")) == ["~/.aws", "~/.ssh"]
         creds = _by(found, "sandbox_credentials")
-        assert [f.label for f in creds] == ["MY_CRED"]
-        assert SECRETS["sandbox_cred_value"] not in repr(found)
+        assert [(f.label, f.heuristic, f.state) for f in creds] == [("sandbox.credentials configured", True, Tri.YES)]
+        blob = repr(found)
+        assert SECRETS["sandbox_cred_value"] not in blob and "MY_CRED" not in blob
+
+    def test_sandbox_credentials_absent_is_known_no(self, ctx, home):
+        _settings(home, {"sandbox": {"enabled": True}})
+        assert _by(R.read(make_agent(), ctx), "sandbox_credentials")[0].state is Tri.NO
+
+    def test_unrecognised_top_level_keys_are_unknown_not_ignored(self, ctx, home):
+        _settings(home, {"theme": "dark", "advisorModel": "x", "permissions": {}, "hooks": {}})
+        unk = _by(R.read(make_agent(), ctx), "unrecognised_setting")
+        assert sorted(f.label for f in unk) == ["advisorModel", "theme"]
+        assert all(f.state is Tri.UNKNOWN and f.reason == "unrecognised key" for f in unk)
+
+    def test_skip_dangerous_mode_prompt_is_reported(self, ctx, home):
+        _settings(home, {"skipDangerousModePermissionPrompt": True})
+        f = _by(R.read(make_agent(), ctx), "skip_dangerous_mode_prompt")[0]
+        assert f.state is Tri.YES and f.heuristic is True
+        assert f.location == "skipDangerousModePermissionPrompt"
+        assert not _by(R.read(make_agent(), ctx), "unrecognised_setting")
+
+    def test_skip_dangerous_mode_prompt_absent_is_known_no(self, ctx, home):
+        _settings(home, {})
+        assert _by(R.read(make_agent(), ctx), "skip_dangerous_mode_prompt")[0].state is Tri.NO
+
+    def test_env_block_reports_names_never_values(self, ctx, home):
+        _settings(home, {"env": {"GITHUB_TOKEN": SECRETS["rule_token"], "FOO": "bar"}})
+        found = R.read(make_agent(), ctx)
+        assert sorted(f.label for f in _by(found, "settings_env_var")) == ["FOO", "GITHUB_TOKEN"]
+        assert SECRETS["rule_token"] not in repr(found) and "bar" not in [f.label for f in found]
+
+    def test_bypass_mode_disabled_is_marked_heuristic(self, ctx, home):
+        _settings(home, {"permissions": {"disableBypassPermissionsMode": "disable"}})
+        assert _by(R.read(make_agent(), ctx), "bypass_mode_disabled")[0].heuristic is True
 
     def test_secret_inside_a_rule_is_masked(self, ctx, home):
         _settings(home, {"permissions": {"allow": [
@@ -113,8 +146,11 @@ class TestManagedAndProjectScopes:
         mode = _by(R.read(make_agent(), ctx), "permission_mode", "managed")[0]
         assert mode.label == "plan" and mode.state is Tri.YES
 
-    def test_missing_managed_file_is_known_no(self, ctx):
-        assert _by(R.read(make_agent(), ctx), "settings_file", "managed")[0].state is Tri.NO
+    def test_missing_managed_file_does_not_read_as_no_managed_settings(self, ctx):
+        found = R.read(make_agent(), ctx)
+        assert _by(found, "settings_file", "managed")[0].state is Tri.NO
+        profile = _by(found, "managed_configuration_profile", "managed")[0]
+        assert profile.state is Tri.UNKNOWN and profile.reason == "managed configuration profile not read"
 
     def test_project_and_local_files_are_reported_per_project(self, ctx, tmp_path):
         proj = tmp_path / "proj"

@@ -39,6 +39,10 @@ _KNOWN_PERMISSION_KEYS = frozenset(
         "denyInsteadOfPrompting",
     }
 )
+_READ_TOP_LEVEL_KEYS = frozenset(
+    {"permissions", "sandbox", "enabledPlugins", "hooks", "env", "skipDangerousModePermissionPrompt"}
+)
+"""Top-level keys this reader reads. Any other key is reported as unrecognised, not ignored."""
 _RULE_LISTS = (("allow", "allow_rule"), ("deny", "deny_rule"), ("ask", "ask_rule"))
 _MAX_LABEL = 300
 
@@ -98,7 +102,7 @@ def _permission_findings(f: _File, perms: dict[str, Any], project_scope: bool) -
     disabled = perms.get("disableBypassPermissionsMode") == "disable"
     out.append(f.finding("permission", "bypass_mode_disabled", Tri.YES if disabled else Tri.NO,
                          "bypassPermissions mode disabled" if disabled else "bypassPermissions mode not disabled",
-                         "permissions.disableBypassPermissionsMode"))  # fmt: skip
+                         "permissions.disableBypassPermissionsMode", heuristic=True))  # fmt: skip
     for key in sorted(set(perms) - _KNOWN_PERMISSION_KEYS):
         out.append(f.finding("permission", "unrecognised_permission_key", Tri.UNKNOWN, _label(str(key)),
                              f"permissions.{_label(str(key))}", reason="unrecognised key"))  # fmt: skip
@@ -115,11 +119,12 @@ def _sandbox_findings(f: _File, sandbox: object) -> list[Finding]:
         out.append(
             f.finding("permission", "sandbox_deny_read", Tri.YES, _label(entry, f.home), "sandbox.filesystem.denyRead")
         )
-    credentials = box.get("credentials")
-    names = credentials if isinstance(credentials, dict) else _strings(credentials)
-    for name in sorted(str(n) for n in names):  # names only: a dict's values are never read
-        out.append(f.finding("permission", "sandbox_credentials", Tri.YES, _label(name), "sandbox.credentials",
-                             heuristic=True))  # fmt: skip
+    # The shape of sandbox.credentials has not been confirmed against documentation, so
+    # nothing inside it is read: not its keys, not its entries, never its values.
+    configured = bool(box.get("credentials"))
+    out.append(f.finding("permission", "sandbox_credentials", Tri.YES if configured else Tri.NO,
+                         "sandbox.credentials configured" if configured else "sandbox.credentials not configured",
+                         "sandbox.credentials", heuristic=True))  # fmt: skip
     return out
 
 
@@ -134,6 +139,24 @@ def _integration_findings(f: _File, data: dict[str, Any]) -> list[Finding]:
     if isinstance(hooks, dict):
         for event in sorted(str(k) for k in hooks):
             out.append(f.finding("integration", "hooks_configured", Tri.YES, _label(event), "hooks"))
+    return out
+
+
+def _top_level_findings(f: _File, data: dict[str, Any]) -> list[Finding]:
+    """Keys outside ``permissions``: the bypass-prompt key, env-var names, and every key not read here."""
+    key = "skipDangerousModePermissionPrompt"
+    skipped = data.get(key) is True
+    # The meaning is inferred from the key's name; it is not in the documentation that was read.
+    out = [f.finding("permission", "skip_dangerous_mode_prompt", Tri.YES if skipped else Tri.NO,
+                     "dangerous-mode permission prompt is skipped" if skipped
+                     else "dangerous-mode permission prompt is not skipped", key, heuristic=True)]  # fmt: skip
+    env = data.get("env")
+    if isinstance(env, dict):
+        for name in sorted(str(k) for k in env):  # names only: values are never read
+            out.append(f.finding("permission", "settings_env_var", Tri.YES, _label(name), "env"))
+    for name in sorted(str(k) for k in data if k not in _READ_TOP_LEVEL_KEYS):
+        out.append(f.finding("permission", "unrecognised_setting", Tri.UNKNOWN, _label(name), _label(name),
+                             reason="unrecognised key"))  # fmt: skip
     return out
 
 
@@ -157,6 +180,7 @@ def _read_file(f: _File, project_scope: bool = False) -> list[Finding]:
     out += _permission_findings(f, perms, project_scope)
     out += _sandbox_findings(f, data.get("sandbox"))
     out += _integration_findings(f, data)
+    out += _top_level_findings(f, data)
     return out
 
 
@@ -205,6 +229,11 @@ class ClaudeCodeSettingsReader:
         """Return findings grouped by scope: managed, user, each project, each process."""
         del agent
         out = _read_file(_File(ctx.managed_dir / "managed-settings.json", "managed", ctx.home))
+        # Managed settings can also arrive as a configuration profile, which is not read.
+        # Without this finding, an absent file would read as "no managed settings".
+        out.append(Finding(NAME, "permission", "managed_configuration_profile", "managed", Tri.UNKNOWN,
+                           "managed configuration profile not read", "managed configuration profile",
+                           "com.anthropic.claudecode", "macOS configuration profile"))  # fmt: skip
         out += _read_file(_File(ctx.home / ".claude" / "settings.json", "user", ctx.home))
         for project in ctx.projects:
             scope = f"project:{tilde(project, ctx.home) or project}"

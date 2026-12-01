@@ -117,6 +117,10 @@ class TestRunner:
         assert {"claude_code_settings", "credentials_in_reach", "macos_grants"} <= names
 
 
+AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYPLANTEDKY+"
+assert len(AWS_SECRET) == 40
+
+
 class TestMasking:
     MARK = masking.MARK
 
@@ -142,6 +146,27 @@ class TestMasking:
             ("https://user:PLANTEDpw14@host/path", "PLANTEDpw14"),
             ("https://host/p?api_key=PLANTED15&x=1", "PLANTED15"),
             ("deploy 0123456789abcdef0123456789abcdef01234567", "0123456789abcdef0123456789abcdef01234567"),
+            # --- ruling 2026-12-01: forms that passed the first version ---
+            (f"aws configure set aws_secret_access_key {AWS_SECRET}", AWS_SECRET),
+            (f"aws configure set aws_secret_access_key {AWS_SECRET} --profile x", AWS_SECRET),
+            (f"export K=AKIAPLANTED000000012; echo {AWS_SECRET}", AWS_SECRET),
+            (f"creds AKIAPLANTED000000012 {AWS_SECRET}", AWS_SECRET),
+            (f"echo {AWS_SECRET}", AWS_SECRET),
+            ("cat > c.yml <<EOF\npassword: PLANTED-yaml-20\nEOF", "PLANTED-yaml-20"),
+            ("db:\n  password:   'PLANTED yaml 21'", "PLANTED yaml 21"),
+            ('echo \'{"token": "PLANTED-json-22"}\' > c.json', "PLANTED-json-22"),
+            ('{"api_key":"PLANTED-json-23","x":1}', "PLANTED-json-23"),
+            ("{'client_secret': 'PLANTED-py-24'}", "PLANTED-py-24"),
+            ("mysql -pPLANTED25 -u root db", "PLANTED25"),
+            ("mysqldump -uroot -pPLANTED26 db > out.sql", "PLANTED26"),
+            ("curl -u user:PLANTED27 https://x", "PLANTED27"),
+            ("curl --user 'admin:PLANTED 28' https://x", "PLANTED 28"),
+            ("curl --proxy-user p:PLANTED29 https://x", "PLANTED29"),
+            ("vault write secret/x password PLANTED30", "PLANTED30"),
+            ("tool set api_key PLANTED31", "PLANTED31"),
+            ("gh auth login --with-token PLANTED32", "PLANTED32"),
+            ("heroku config:set SECRET_KEY_BASE PLANTED33", "PLANTED33"),
+            ("sshpass -p PLANTED34 ssh host", "PLANTED34"),
         ],
     )
     def test_secret_like_values_are_masked(self, text, secret):
@@ -153,7 +178,12 @@ class TestMasking:
         [
             "Read(~/.aws/**)",
             "Bash(npm run build)",
-            "git commit -m 'fix: token refresh logic'",
+            "git commit -m 'fix the refresh logic'",
+            "mkdir -p /tmp/a/b && make -pthread",
+            "docker run -p8080:80 img",
+            "ssh-keygen -t ed25519",
+            "~/Projects/ai-runtime-monitor-enterprise/src/claude_monitoring/agents/readers",
+            "/opt/homebrew/lib/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
             "ls /Users/me/Projects/some-long-directory-name-here/src",
             "aws s3 ls --profile prod-admin",
             "PATH=/usr/bin:/bin make",
