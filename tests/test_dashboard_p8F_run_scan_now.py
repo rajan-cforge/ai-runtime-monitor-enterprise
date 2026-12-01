@@ -352,8 +352,11 @@ class TestHandlerBodyByteIdenticalVsBase:
 def _extract_method_body(source: str, start_idx: int) -> str:
     """Return method body from `def X` through last body line before
     the next same-indent def / class-end. Approximate but stable."""
-    # Read from def line forward.
-    remaining = source[start_idx:]
+    # Read from the start of the def's own line, so its indent is measured.
+    # (Slicing at the "def" itself made the indent 0, the loop never stopped,
+    # and the "method body" was the rest of the file.)
+    line_start = source.rfind("\n", 0, start_idx) + 1
+    remaining = source[line_start:]
     lines = remaining.split("\n")
     # First line is the def; subsequent must be indented more than def.
     def_line = lines[0]
@@ -377,23 +380,44 @@ def _extract_method_body(source: str, start_idx: int) -> str:
 
 
 class TestCheckAuthExemptionTupleUnchanged:
-    """M8 / CF-4: `_check_auth` exemption tuple in dashboard_handler.py
-    MUST NOT gain any P8-F routes. Byte-identity around the exemption
-    check vs base SHA."""
+    """M8 / CF-4: the body of `_check_auth` is pinned.
 
-    def test_check_auth_exemption_unchanged(self):
+    The pin is a hash of the method body only. Any edit to `_check_auth`
+    changes it and must come with a deliberate update here, reviewed by a
+    human. The behaviour guard is `tests/test_auth_open_paths.py`.
+
+    History: until 2026-12-01 this compared against `origin/main`, and a
+    bug in `_extract_method_body` made it compare the whole rest of the
+    file, so it failed on any edit to the handler. The pin was updated in
+    the same change that replaced the `.html` suffix exemption with the
+    exact `OPEN_PATHS` allowlist (Rajan ruling 2026-12-01).
+    """
+
+    EXPECTED_SHA256 = "696ce90e203950dbbc822dbbdab091d401ecd267a4ceafd27be183d2294f3636"
+
+    def test_extractor_returns_only_the_method(self):
         current = _read_handler()
-        base = _read_handler_at_base_sha()
-        # Locate the _check_auth definition.
-        needle = "def _check_auth"
-        cur_idx = current.find(needle)
-        base_idx = base.find(needle)
-        assert cur_idx > 0 and base_idx > 0
-        cur_body = _extract_method_body(current, cur_idx)
-        base_body = _extract_method_body(base, base_idx)
-        assert cur_body == base_body, (
-            "M8/CF-4 safe-default flip: _check_auth body changed vs "
-            "origin/main:0106b77. Any change here is a HALT trigger."
+        body = _extract_method_body(current, current.find("def _check_auth"))
+        assert body.lstrip().startswith("def _check_auth")
+        assert body.count("\n    def ") == 0 and "def do_GET" not in body
+        assert len(body.splitlines()) < 60
+
+    def test_check_auth_body_is_pinned(self):
+        current = _read_handler()
+        cur_idx = current.find("def _check_auth")
+        assert cur_idx > 0
+        cur_hash = hashlib.sha256(_extract_method_body(current, cur_idx).encode()).hexdigest()
+        assert cur_hash == self.EXPECTED_SHA256, (
+            "M8/CF-4 safe-default flip: the body of _check_auth changed. "
+            f"current SHA256={cur_hash!r}. Any change here is a HALT trigger: "
+            "get a human review, then update EXPECTED_SHA256."
+        )
+
+    def test_open_paths_allowlist_is_pinned(self):
+        from claude_monitoring.dashboard_handler import OPEN_PATHS
+
+        assert frozenset({"/", "/favicon.ico"}) == OPEN_PATHS, (
+            "M8/CF-4: the set of token-free paths changed. HALT trigger."
         )
 
 

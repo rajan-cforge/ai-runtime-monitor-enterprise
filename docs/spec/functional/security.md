@@ -90,6 +90,18 @@ banner. ``ensure_dashboard_token()`` failures are suppressed so a
 status display never crashes the CLI on a permissions-broken token
 file; in that case the URL falls back to the token-less form.
 
+**Open paths (2026-12-01).** `DashboardHandler._check_auth` serves a path without a
+token only when it is an exact member of `dashboard_handler.OPEN_PATHS` (`/` and
+`/favicon.ico`). There is no suffix, prefix or pattern exemption, and a path under
+`/api/` is never open even if it were added to the set. Until this change, any path
+ending in `.html` skipped the token check. No route on `main` returned data that way,
+but only because `do_GET` rewrites prefix routes before the check. The two
+browser-extension POST endpoints (`/api/browser/ingest`, `/api/browser/heartbeat`)
+remain exempt in `do_POST`, by exact match, as before. `DISABLE_DASHBOARD_AUTH=1`
+remains the test-only opt-out. Guards: `tests/test_auth_open_paths.py` (behaviour,
+through the real handler) and the pinned hash of the `_check_auth` body in
+`tests/test_dashboard_p8F_run_scan_now.py`.
+
 ### 2.5 Sensitive data masking
 
 ```python

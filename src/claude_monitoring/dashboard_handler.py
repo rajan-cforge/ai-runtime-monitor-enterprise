@@ -94,6 +94,10 @@ _discovery_scan_state: dict = {
 _discovery_scan_state_lock = threading.Lock()
 
 
+OPEN_PATHS = frozenset({"/", "/favicon.ico"})
+"""Paths served without a token. Exact matches only: they carry no data."""
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     """HTTP request handler for the dashboard."""
 
@@ -103,13 +107,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _check_auth(self, path: str, params: dict) -> bool:
         """Return True when the request is authorized.
 
-        Unauthenticated paths: the dashboard HTML itself (so users can bookmark
-        localhost:9081 and paste their token), favicon, and CORS preflight.
-        Everything under /api/ requires a valid token — either via
-        ``?token=...`` query param or ``Authorization: Bearer ...`` header.
+        Open paths are the exact entries of ``OPEN_PATHS``: the dashboard HTML
+        (so users can bookmark localhost:9081 and paste their token) and the
+        favicon. There is no suffix, prefix or pattern exemption. Anything
+        under /api/ is never open, whatever ``OPEN_PATHS`` contains. Every
+        other path requires a valid token — either via ``?token=...`` query
+        param or ``Authorization: Bearer ...`` header.
         """
-        # HTML/static routes are open so the page can load and prompt for a token.
-        if path == "/" or path.endswith(".html") or path == "/favicon.ico":
+        if not path.startswith("/api/") and path in OPEN_PATHS:
             return True
         # Loopback-only: DISABLE_DASHBOARD_AUTH=1 lets tests opt out.
         if os.environ.get("DISABLE_DASHBOARD_AUTH") == "1":
