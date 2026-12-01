@@ -43,8 +43,13 @@ _RULE_LISTS = (("allow", "allow_rule"), ("deny", "deny_rule"), ("ask", "ask_rule
 _MAX_LABEL = 300
 
 
-def _label(value: object) -> str:
-    return mask_text(value)[:_MAX_LABEL] if isinstance(value, str) else ""
+def _label(value: object, home: Path | None = None) -> str:
+    """Mask a string from a settings file and write the home directory as ``~``."""
+    if not isinstance(value, str):
+        return ""
+    if home is not None:
+        value = value.replace(str(home), "~")
+    return mask_text(value)[:_MAX_LABEL]
 
 
 class _File:
@@ -53,6 +58,7 @@ class _File:
     def __init__(self, path: Path, scope: str, home: Path) -> None:
         self.path = path
         self.scope = scope
+        self.home = home
         self.shown = tilde(str(path), home) or str(path)
 
     def finding(
@@ -85,9 +91,9 @@ def _permission_findings(f: _File, perms: dict[str, Any], project_scope: bool) -
                              reason="value is not a documented permission mode"))  # fmt: skip
     for list_key, finding_key in _RULE_LISTS:
         for rule in _strings(perms.get(list_key)):
-            out.append(f.finding("permission", finding_key, Tri.YES, _label(rule), f"permissions.{list_key}"))
+            out.append(f.finding("permission", finding_key, Tri.YES, _label(rule, f.home), f"permissions.{list_key}"))
     for directory in _strings(perms.get("additionalDirectories")):
-        out.append(f.finding("permission", "additional_directory", Tri.YES, _label(directory),
+        out.append(f.finding("permission", "additional_directory", Tri.YES, _label(directory, f.home),
                              "permissions.additionalDirectories"))  # fmt: skip
     disabled = perms.get("disableBypassPermissionsMode") == "disable"
     out.append(f.finding("permission", "bypass_mode_disabled", Tri.YES if disabled else Tri.NO,
@@ -106,7 +112,9 @@ def _sandbox_findings(f: _File, sandbox: object) -> list[Finding]:
                      "shell sandbox enabled" if enabled else "shell sandbox not enabled", "sandbox.enabled")]  # fmt: skip
     filesystem = box.get("filesystem") if isinstance(box.get("filesystem"), dict) else {}
     for entry in _strings(filesystem.get("denyRead")):
-        out.append(f.finding("permission", "sandbox_deny_read", Tri.YES, _label(entry), "sandbox.filesystem.denyRead"))
+        out.append(
+            f.finding("permission", "sandbox_deny_read", Tri.YES, _label(entry, f.home), "sandbox.filesystem.denyRead")
+        )
     credentials = box.get("credentials")
     names = credentials if isinstance(credentials, dict) else _strings(credentials)
     for name in sorted(str(n) for n in names):  # names only: a dict's values are never read
@@ -199,7 +207,7 @@ class ClaudeCodeSettingsReader:
         out = _read_file(_File(ctx.managed_dir / "managed-settings.json", "managed", ctx.home))
         out += _read_file(_File(ctx.home / ".claude" / "settings.json", "user", ctx.home))
         for project in ctx.projects:
-            scope = f"project:{project}"
+            scope = f"project:{tilde(project, ctx.home) or project}"
             root = Path(project)
             if not root.is_dir():
                 out.append(Finding(NAME, "permission", "settings_file", scope, Tri.UNKNOWN, "project path missing",

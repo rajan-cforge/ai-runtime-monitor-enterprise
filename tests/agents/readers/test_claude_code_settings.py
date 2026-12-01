@@ -186,3 +186,18 @@ class TestProcessScope:
         found = R.read(make_agent(), dataclasses.replace(ctx, process_args=None))
         f = _by(found, "bypass_flag")[0]
         assert f.state is Tri.UNKNOWN and f.scope == "user"
+
+
+class TestNoUsernameInOutput:
+    """A project under the home directory must not put the home path (the username) in any field."""
+
+    def test_project_scope_and_labels_are_home_relative(self, ctx, home):
+        proj = home / "Projects" / "x"
+        write(proj / ".claude/settings.json", json.dumps({"permissions": {
+            "allow": [f"Read({home}/Projects/x/**)"], "additionalDirectories": [f"{home}/data"]}}))  # fmt: skip
+        found = R.read(make_agent(), dataclasses.replace(ctx, projects=(str(proj), str(home / "gone"))))
+        blob = json.dumps([f.to_dict() for f in found])
+        assert str(home) not in blob
+        assert _by(found, "allow_rule", "project:~/Projects/x")[0].label == "Read(~/Projects/x/**)"
+        assert _by(found, "additional_directory")[0].label == "~/data"
+        assert _by(found, "settings_file", "project:~/gone")[0].state is Tri.UNKNOWN
