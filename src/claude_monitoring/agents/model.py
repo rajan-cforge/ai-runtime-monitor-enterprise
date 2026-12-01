@@ -85,6 +85,8 @@ class Agent:
     session_agent_types: tuple[str, ...] = ()
     launchd_programs: dict[str, str] = field(default_factory=dict)
     """Label -> resolved program path, for LaunchAgents claimed by label. Not serialised."""
+    interpreter_hosted: bool = False
+    """True when the agent runs as a script under a generic interpreter such as node."""
     no_process_reason: str | None = None
     """Why this agent can never be matched to a process, when it cannot."""
 

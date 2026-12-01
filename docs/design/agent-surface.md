@@ -501,3 +501,18 @@ These were not in the approved note. Each came from running T1 against this mach
 4. **Unknown apps are not swept.** An unregistered `.app` is not listed: there is no
    honest way to decide an arbitrary app is an AI agent. Unregistered LaunchAgents are
    listed only when the label contains an AI vendor word, as `heuristic`.
+5. **Honest "not running".** `not-running` is reported only when nothing contradicts it.
+   It becomes `unknown` with the reason when one of this user's processes has no readable
+   executable; when launchd could not be asked about a service agent, or names a pid
+   that is missing or runs another program; and, for agents that are node packages
+   (Codex CLI, Gemini CLI, OpenClaw), when any node process hides its script. ✔ On this
+   machine that last case is permanent while `npm run dev` or an MCP server started by
+   `npx` is running, so Codex CLI and Gemini CLI read `unknown`, not `not-running`.
+6. **Heuristic process joins.** `argv0` (executable unreadable, absolute `argv[0]` under
+   an anchor) and `script-after-flags` (a path after interpreter flags, which may be a
+   flag's value) are labelled `heuristic`. A LaunchAgent attached because its program
+   lies inside an agent's install, and not by registered label, is `heuristic`.
+7. **What counts as Vigil (INV-E).** This process and its descendants, plus any process
+   of this user running the same interpreter binary with `-m claude_monitoring…` or with
+   this install's own console script. Limit: another program run by the same interpreter
+   binary under a module it names `claude_monitoring` would be excluded too.

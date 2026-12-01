@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 _INSTALLED = TriValue(Tri.YES)
 _VERSION_RE = re.compile(r"^\d+(\.\d+)+")
-_INTERPRETER_RE = re.compile(r"^(node|bun|deno|ruby|python)[\d.]*$")
+_INTERPRETER_RE = re.compile(r"^(node|bun|deno|ruby|python)[\d.]*$", re.IGNORECASE)
 _AI_LABEL_WORDS = ("claude", "anthropic", "openai", "chatgpt", "codex", "copilot", "gemini", "ollama", "openclaw")
 
 
@@ -81,6 +81,8 @@ class RegistryEntry:
     """(``assets.source``, component kind) pairs that belong to this agent."""
     session_agent_types: tuple[str, ...] = ()
     extra_aliases: tuple[str, ...] = ()
+    interpreter_hosted: bool = False
+    """The agent is a script run by a generic interpreter (node), not its own executable."""
 
     @property
     def aliases(self) -> tuple[str, ...]:
@@ -119,6 +121,7 @@ KNOWN_AGENTS: tuple[RegistryEntry, ...] = (
     ),
     RegistryEntry(
         slug="codex-cli",
+        interpreter_hosted=True,
         name="Codex CLI",
         kind="cli",
         paths=tuple(t % "@openai/codex" for t in _NODE),
@@ -133,6 +136,7 @@ KNOWN_AGENTS: tuple[RegistryEntry, ...] = (
     ),
     RegistryEntry(
         slug="openclaw",
+        interpreter_hosted=True,
         name="OpenClaw",
         kind="cli",
         paths=tuple(t % "openclaw" for t in _NODE),
@@ -150,6 +154,7 @@ KNOWN_AGENTS: tuple[RegistryEntry, ...] = (
     ),
     RegistryEntry(
         slug="gemini-cli",
+        interpreter_hosted=True,
         name="Gemini CLI",
         kind="cli",
         paths=("{brew}/Cellar/gemini-cli/*", *(t % "@google/gemini-cli" for t in _NODE)),
@@ -223,7 +228,7 @@ def _scan_apps(ctx: DiscoveryContext, drafts: dict[str, _Draft], by_bundle: dict
         if isinstance(version, str):
             draft.versions.append(version)
         for pattern in entry.bundle_helpers:
-            for helper in sorted(app.glob(pattern)):
+            for helper in (Path(p) for p in ctx.expand(str(app).replace("{", "{{").replace("}", "}}") + "/" + pattern)):
                 draft.components.append(
                     Component("helper", helper.name, tilde(str(helper), ctx.home), JOIN_EXACT, "app bundle")
                 )
@@ -317,7 +322,9 @@ def _scan_launch_agents(ctx: DiscoveryContext, drafts: dict[str, _Draft]) -> lis
                     name=label,
                     kind="service",
                     known=False,
-                    installed=_INSTALLED,
+                    installed=_INSTALLED
+                    if identity and os.path.exists(identity)
+                    else TriValue(Tri.UNKNOWN, "a LaunchAgent plist exists but its program was not found"),
                     components=[Component("launch_agent", label, shown_path, JOIN_HEURISTIC, "label keyword")],
                     no_process_reason="unregistered LaunchAgent: no executable anchor",
                 )
@@ -403,6 +410,7 @@ def discover_agents(ctx: DiscoveryContext, conn: sqlite3.Connection | None = Non
                 anchors=tuple(dict.fromkeys(draft.anchors)),
                 session_agent_types=entry.session_agent_types,
                 launchd_programs=dict(draft.launchd_programs),
+                interpreter_hosted=entry.interpreter_hosted,
                 no_process_reason="runs inside the browser process" if entry.kind == "extension" else None,
             )
         )

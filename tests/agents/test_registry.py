@@ -259,3 +259,23 @@ class TestReviewerFindingsRegistry:
     def test_launchd_program_is_recorded_for_exact_labels_only(self, populated):
         openclaw = _by_id(registry.discover_agents(populated))["openclaw"]
         assert set(openclaw.launchd_programs) == {"ai.openclaw.gateway"}
+
+
+class TestSecondReviewFindingsRegistry:
+    def test_unregistered_launch_agent_with_missing_program_is_not_installed(self, machine):
+        make_launch_agent(machine.home / "Library" / "LaunchAgents", "com.foo.claude-helper", ["/gone/helper"])
+        agent = _by_id(registry.discover_agents(machine))["launchd:com.foo.claude-helper"]
+        assert agent.installed.state is Tri.UNKNOWN and agent.installed.reason
+
+    def test_unregistered_launch_agent_with_existing_program_is_installed(self, machine):
+        program = machine.home / "bin" / "helper"
+        program.parent.mkdir()
+        program.write_text("")
+        make_launch_agent(machine.home / "Library" / "LaunchAgents", "com.foo.claude-helper", [str(program)])
+        agent = _by_id(registry.discover_agents(machine))["launchd:com.foo.claude-helper"]
+        assert agent.installed.state is Tri.YES
+
+    def test_interpreter_hosted_flag(self, populated):
+        agents = _by_id(registry.discover_agents(populated))
+        assert agents["openclaw"].interpreter_hosted and agents["codex-cli"].interpreter_hosted
+        assert not agents["claude-code"].interpreter_hosted and not agents["sculptor"].interpreter_hosted

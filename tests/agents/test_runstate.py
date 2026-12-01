@@ -10,9 +10,14 @@ def _p(pid, exe, name="", ppid=1, cmdline=()):
     return ProcessInfo(pid=pid, ppid=ppid, name=name or exe.rsplit("/", 1)[-1], exe=exe, cmdline=tuple(cmdline))
 
 
+VIGIL = runstate.VigilIdentity(
+    interpreter="/v/bin/python3.12", scripts=frozenset({"/v/bin/ai-monitor", "/v/bin/claude-watch"})
+)
+
+
 def _states(populated, procs, self_pid=999_999):
     agents = registry.discover_agents(populated)
-    return runstate.compute_run_states(agents, procs, populated, self_pid=self_pid, launchd_pids={})
+    return runstate.compute_run_states(agents, procs, populated, self_pid=self_pid, launchd_pids={}, vigil=VIGIL)
 
 
 class TestExactJoin:
@@ -180,10 +185,11 @@ class TestReviewerFindingsRunState:
         node = str(populated.brew / "bin/node")
         script = str(populated.brew / "lib/node_modules/openclaw/dist/index.js")
         procs = [_p(15, node, name="node", cmdline=(node, "--no-warnings", script, "/tmp/data"))]
-        assert _states(populated, procs)["openclaw"].state == "running"
+        rs = _states(populated, procs)["openclaw"]
+        assert rs.state == "running" and rs.join == "heuristic"
 
     def test_versioned_interpreter_name_is_recognised(self, populated):
-        py = "/opt/x/bin/python3.12"
+        py = "/opt/x/bin/python3.11"
         script = str(populated.brew / "lib/node_modules/openclaw/tool.py")
         assert _states(populated, [_p(16, py, cmdline=(py, script))])["openclaw"].state == "running"
 
@@ -199,20 +205,72 @@ class TestReviewerFindingsRunState:
         assert rs.state == "running" and rs.processes[0].via == "script"
 
     def test_vigil_process_spawned_by_an_agent_is_not_agent_activity(self, populated):
-        py = "/usr/bin/python3"
+        py = VIGIL.interpreter
         procs = [
             _p(20, self._claude(populated), name="2.1.333"),
             _p(21, py, ppid=20, cmdline=(py, "-m", "claude_monitoring.monitor", "--status")),
             _p(22, "/usr/bin/sqlite3", ppid=21),
-            _p(23, "/opt/x/bin/python3.12", ppid=20, cmdline=("/opt/x/bin/python3.12", "/v/bin/ai-monitor", "agents")),
+            _p(23, py, ppid=20, cmdline=(py, "/v/bin/ai-monitor", "agents")),
         ]
         rs = _states(populated, procs)["claude-code"]
         assert [p.pid for p in rs.processes] == [20]
 
     def test_standalone_vigil_daemon_is_never_attributed(self, populated):
-        py = "/usr/bin/python3"
+        py = VIGIL.interpreter
         states = _states(populated, [_p(30, py, cmdline=(py, "-m", "claude_monitoring.monitor", "--start"))])
         assert all(s.state != "running" for s in states.values())
+
+    def test_process_cannot_hide_by_naming_itself_after_vigil(self, populated):
+        """Evasion: Vigil-looking arguments under another interpreter or path do not exclude."""
+        claude = self._claude(populated)
+        other = "/usr/bin/python3"
+        procs = [
+            _p(40, claude, name="2.1.333"),
+            _p(41, other, ppid=40, cmdline=(other, "-m", "claude_monitoring.monitor")),
+            _p(42, other, ppid=40, cmdline=(other, "/tmp/ai-monitor")),
+            _p(43, VIGIL.interpreter, ppid=40, cmdline=(VIGIL.interpreter, "/tmp/x.py", "ai-monitor")),
+            _p(44, VIGIL.interpreter, ppid=40, cmdline=(VIGIL.interpreter, "/tmp/x.py", "-m", "claude_monitoring")),
+            _p(45, "/bin/sh", ppid=41),
+        ]
+        rs = _states(populated, procs)["claude-code"]
+        assert [p.pid for p in rs.processes] == [40, 41, 42, 43, 44, 45]
+
+    def test_agent_executable_is_matched_even_with_vigil_looking_arguments(self, populated):
+        claude = self._claude(populated)
+        rs = _states(populated, [_p(50, claude, name="2.1.333", cmdline=(claude, "-m", "claude_monitoring.monitor"))])
+        assert rs["claude-code"].state == "running"
+
+    def test_other_users_process_is_not_treated_as_vigil(self, populated):
+        py = VIGIL.interpreter
+        procs = [
+            _p(60, self._claude(populated), name="2.1.333"),
+            ProcessInfo(61, 60, "python", py, (py, "-m", "claude_monitoring.monitor"), same_user=False),
+        ]
+        assert [p.pid for p in _states(populated, procs)["claude-code"].processes] == [60, 61]
+
+    def test_default_identity_matches_how_the_process_table_sees_this_process(self):
+        import os
+
+        identity = runstate.default_vigil_identity()
+        me = next(p for p in runstate.snapshot_processes() if p.pid == os.getpid())
+        assert identity.interpreter == me.exe
+        assert all(s.rsplit("/", 1)[-1] in ("ai-monitor", "claude-watch") for s in identity.scripts)
+
+    def test_real_vigil_subprocess_is_recognised_on_this_machine(self):
+        """Empirical: a real child running ``-m claude_monitoring`` is identified as Vigil."""
+        import subprocess
+        import sys
+        import time
+
+        child = subprocess.Popen([sys.executable, "-m", "claude_monitoring.agents", "--sleep-for-test"])
+        try:
+            time.sleep(0.3)
+            procs = runstate.snapshot_processes()
+            mine = next(p for p in procs if p.pid == child.pid)
+            assert runstate._is_vigil(mine, runstate.default_vigil_identity())
+        finally:
+            child.kill()
+            child.wait()
 
     def test_missing_launchd_data_is_unknown_for_a_service_agent(self, populated):
         agents = registry.discover_agents(populated)
@@ -249,3 +307,64 @@ class TestReviewerFindingsRunState:
 
         procs = runstate.snapshot_processes()
         assert procs is not None and os.getpid() in {p.pid for p in procs}
+
+
+class TestSecondReviewFindings:
+    """Regressions for the second independent review of T1 (BLOCK, 2026-11-30)."""
+
+    def test_opaque_interpreter_makes_interpreter_hosted_agents_unknown(self, populated):
+        """A node process whose script cannot be seen might be OpenClaw started by hand."""
+        node = str(populated.brew / "bin/node")
+        states = _states(populated, [_p(1, node, name="node", cmdline=("openclaw-gateway",))])
+        for agent_id in ("openclaw", "codex-cli", "gemini-cli"):
+            assert states[agent_id].state == "unknown", agent_id
+            assert "node processes" in states[agent_id].reason
+
+    def test_relative_script_is_opaque_too(self, populated):
+        node = str(populated.brew / "bin/node")
+        states = _states(populated, [_p(2, node, name="node", cmdline=(node, "dist/index.js"))])
+        assert states["openclaw"].state == "unknown"
+
+    def test_opaque_interpreter_does_not_cloud_native_agents(self, populated):
+        node = str(populated.brew / "bin/node")
+        states = _states(populated, [_p(3, node, name="node", cmdline=("some-title",))])
+        assert states["sculptor"].state == "not-running" and states["claude-code"].state == "not-running"
+
+    def test_resolvable_unrelated_script_is_not_opaque(self, populated):
+        node = str(populated.brew / "bin/node")
+        states = _states(populated, [_p(4, node, name="node", cmdline=(node, "/tmp/other.js"))])
+        assert states["openclaw"].state == "not-running"
+
+    def test_flag_value_before_the_script_is_not_an_exact_join(self, populated):
+        node = str(populated.brew / "bin/node")
+        preload = str(populated.brew / "lib/node_modules/openclaw/preload.js")
+        rs = _states(populated, [_p(5, node, name="node", cmdline=(node, "--require", preload, "/tmp/unrelated.js"))])
+        assert rs["openclaw"].join != "exact"
+        assert rs["openclaw"].state in ("running", "unknown")
+        if rs["openclaw"].state == "running":
+            assert rs["openclaw"].join == "heuristic"
+
+    def test_script_directly_after_the_interpreter_is_exact(self, populated):
+        node = str(populated.brew / "bin/node")
+        script = str(populated.brew / "lib/node_modules/openclaw/dist/index.js")
+        rs = _states(populated, [_p(6, node, name="node", cmdline=(node, script))])["openclaw"]
+        assert rs.join == "exact" and rs.processes[0].via == "script"
+
+    def test_capitalised_framework_python_is_an_interpreter(self):
+        assert runstate.is_interpreter("/x/Python.app/Contents/MacOS/Python")
+        assert not runstate.is_interpreter("/Applications/Pythonista.app/Contents/MacOS/Pythonista")
+
+    def test_vigil_started_with_interpreter_options_is_still_recognised(self, populated):
+        py = VIGIL.interpreter
+        claude = str(populated.home / ".local/share/claude/versions/2.1.333")
+        procs = [
+            _p(7, claude, name="2.1.333"),
+            _p(8, py, ppid=7, cmdline=(py, "-X", "utf8", "-W", "error", "-B", "-m", "claude_monitoring.monitor")),
+        ]
+        assert [p.pid for p in _states(populated, procs)["claude-code"].processes] == [7]
+
+    def test_python_module_or_stdin_process_does_not_cloud_node_hosted_agents(self, populated):
+        """Every interpreter-hosted agent in the registry is a node package."""
+        py = "/x/Python.app/Contents/MacOS/Python"
+        procs = [_p(9, py, cmdline=(py, "-m", "http.server")), _p(10, py, cmdline=(py, "-"))]
+        assert _states(populated, procs)["codex-cli"].state == "not-running"
