@@ -456,7 +456,7 @@ class TestEmptyExecutableRuling:
         hidden = ProcessInfo(91, 90, "x", "", ("./tool", "run"))
         states = _states(populated, [LAUNCHD, shell, hidden])
         assert states["sculptor"].state == "unknown"
-        assert states["sculptor"].reason == "1 of this user's processes could not be read"
+        assert states["sculptor"].reason == "1 process could not be read (Docker Desktop is a common cause)"
 
     def test_c_launchd_parent_proves_nothing(self, populated):
         states = _states(populated, [LAUNCHD, ProcessInfo(92, 1, "x", "", ("tool",))])
@@ -489,7 +489,7 @@ class TestEmptyExecutableRuling:
         docker = _p(60, "/Applications/Docker.app/Contents/MacOS/com.docker.backend", ppid=1)
         procs = [LAUNCHD, docker, ProcessInfo(61, 60, "a", "", ()), ProcessInfo(62, 61, "b", "", ("b",))]
         states = _states(populated, procs)
-        assert states["sculptor"].reason == "1 of this user's processes could not be read"
+        assert states["sculptor"].reason == "1 process could not be read (Docker Desktop is a common cause)"
 
     def test_c_no_readable_ancestor_is_unreadable_and_carries_the_count(self, populated):
         procs = [
@@ -500,7 +500,7 @@ class TestEmptyExecutableRuling:
         ]
         states = _states(populated, procs)
         assert states["sculptor"].state == "unknown"
-        assert states["sculptor"].reason == "3 of this user's processes could not be read"
+        assert states["sculptor"].reason == "3 processes could not be read (Docker Desktop is a common cause)"
 
     def test_empty_sweep_reads_unknown_for_every_agent(self, populated):
         agents = registry.discover_agents(populated)

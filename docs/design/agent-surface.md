@@ -413,6 +413,20 @@ MCP servers       5 nodes · 3 configured · 2 runtime-only · 0 name collisions
 Readers           claude_code_settings ok · macos_grants unknown(TCC) · …
 ```
 
+### Manual check: hostile names (INV-B)
+
+```
+.venv/bin/python scripts/dev/agents_hostile_demo.py 9098
+```
+
+Serves `/agents` on a spare port against a temporary home with no real data. An AWS
+profile, an MCP server, a plugin, a project path and a settings rule are each named with
+an `<img onerror>` tag, a `<script>` tag, a `javascript:` URL and a 300-character string.
+It prints the URL and the path of the file holding the token. Every name must appear as
+plain text; a payload that ran would change the tab title to `XSS-RAN`. A directory name
+cannot contain `/`, so the project-path forms drop the closing-tag slash and split the
+long string over two directories.
+
 ## 6. What "credentials in reach" means
 
 A credential is **in reach** of an agent when a process of that agent could open it using
@@ -484,6 +498,19 @@ read: the Keychain service and account names for Claude Code's own login.
   its pid under any label (checked 2026-12-01). Nothing but its own `argv[0]` says what
   it is, and that is not trusted. While Docker Desktop runs, every agent that is not
   running reads `unknown (1 of this user's processes could not be read)`.
+- **A terminal app that launches an agent with no shell in between counts as an
+  application parent.** A child of it with no readable executable is then treated as part
+  of the terminal app, not as unreadable.
+- **Not in this build:** the extension-manifest reader (extension permissions stay in the
+  legacy dashboard), and the switch of `/` to the new page. `/agents` ships beside the old
+  dashboard, which stays at `/`.
+- **MCP argument redaction over-masks.** A value after `-H`, `-u`, `-e` or `-p`, a long
+  URL path segment containing a digit, and anything after `=` or `;` in a URL path are
+  masked and left out of the fingerprint. Two servers that differ only in such a value
+  share one node. A bare positional secret with no token shape is not recognised.
+- **MCP project configuration** (`.mcp.json`) is read for the ten most recent projects
+  only; older projects are reported as not read. Which servers were called at runtime
+  is not mapped yet.
 - **Run-state for agents that run under node** (Codex CLI, Gemini CLI, OpenClaw): a node
   process is classified only when the argument directly after `node` is an absolute
   script path, or launchd reports its pid. If any other node process is running, these
@@ -505,7 +532,22 @@ read: the Keychain service and account names for Claude Code's own login.
   never changes `reach`.
 - **Outside both controls.** MCP servers and hooks started by Claude Code run outside
   its deny rules and its sandbox. Their reach is the unsandboxed rule of §6.
-- **Command masking** misses a secret passed positionally or under an innocuous name.
+- **Command masking** misses a secret passed positionally with no recognisable shape, or
+  under a name that does not look like a secret. An unquoted value ends at `;`, `&`, `|`
+  or `)`, which end it for the shell too. Masking is applied only to text about to be
+  returned, never to the whole table.
+- **Masking is frozen** (ruling 2026-12-02). It recognises GitHub, OpenAI/Anthropic and
+  Slack token prefixes, AWS key ids, a 40-character AWS secret (including after `=` and with
+  a leading `/`), PEM private-key blocks, and values in a secret position (flag, `NAME=value`,
+  header, user:password, URL userinfo and query). A new gap is fixed only if it leaks one of
+  those shapes or fails a generated test; otherwise it is recorded here or as an issue.
+  Not masked: an MCP server's name.
+  One override (ruling on PR #173): an MCP command string is parsed with a shell-aware
+  splitter, so a quoted header is one argument and keeps only its name; a string that
+  cannot be parsed shows its executable only.
+- **Stored commands contain unmasked secrets.** Masking happens when text is returned,
+  not when it is stored: the database holds commands as observed, including 56 on this
+  machine that contain a token or key id. Tracked for v0.3.0 (mask at write time).
 
 ## Derived during implementation (needs ratification)
 

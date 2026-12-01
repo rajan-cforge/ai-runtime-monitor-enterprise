@@ -236,6 +236,107 @@ The dashboard at `http://localhost:9081` is bearer-token authenticated and bound
 - **Alerts** — sensitive data alerts with pattern filtering and session-level triage
 - **Activity Timeline** — unified chronological feed across all AI sources
 
+## Agent view
+
+Vigil answers five questions for each AI agent on this Mac that is in its registry
+(macOS only):
+
+- **What it is** — its components (app, CLI, extension, helper, LaunchAgent), version, and
+  whether it is installed.
+- **Is it running** — `running`, `not-running` or `unknown` with the reason.
+- **What it can reach** — for Claude Code, the permission mode and the allow / ask / deny
+  rule counts per settings scope (managed, user, and the ten most recent projects);
+  macOS privacy grants read `unknown` because Vigil does not read TCC.db. Credentials in
+  reach are listed by name and location only (AWS profiles, SSH keys, gcloud configurations,
+  agent auth files). Vigil never reads, stores or shows a credential value.
+- **What it is connected to** — MCP servers configured for Claude Code, Claude Desktop and
+  Cursor, with arguments redacted; plugins and hooks from Claude Code settings.
+- **What it did** — counts from the last 7 days of activity Vigil already records, and for
+  each credential whether a recorded command or tool event referenced it. A credential is
+  `known-yes` (with evidence) or `unknown`; it is never reported as "not used".
+
+Every cell is `known-yes`, `known-no` or `unknown` with a reason. The Coverage view shows,
+per agent, how much of each answer is known.
+
+### Known limits
+
+- **Vigil lists only agents in its registry. An AI app that is not in the registry is
+  not shown.** There is no sweep for unregistered apps in this build. An unregistered
+  LaunchAgent is shown only when its label contains an AI vendor word.
+- **Installed** is `known-yes` only when an app bundle, a CLI install, or an extension
+  version with a manifest was found. A helper, an empty extension directory or a
+  LaunchAgent plist alone reads `unknown`. App bundles whose `Info.plist` cannot be read
+  are listed together as one `app:unreadable` entry, because without the bundle
+  identifier they cannot be matched to an agent.
+- **Docker Desktop makes "not running" unknowable.** ✔ Docker Desktop's `cagent` process
+  has no readable executable, its direct parent is launchd, and launchd does not list
+  its pid under any label (checked 2026-12-01). Nothing but its own `argv[0]` says what
+  it is, and that is not trusted. While Docker Desktop runs, every agent that is not
+  running reads `unknown (1 of this user's processes could not be read)`.
+- **A terminal app that launches an agent with no shell in between counts as an
+  application parent.** A child of it with no readable executable is then treated as part
+  of the terminal app, not as unreadable.
+- **Not in this build:** the extension-manifest reader (extension permissions stay in the
+  legacy dashboard), and the switch of `/` to the new page. `/agents` ships beside the old
+  dashboard, which stays at `/`.
+- **MCP argument redaction over-masks.** A value after `-H`, `-u`, `-e` or `-p`, a long
+  URL path segment containing a digit, and anything after `=` or `;` in a URL path are
+  masked and left out of the fingerprint. Two servers that differ only in such a value
+  share one node. A bare positional secret with no token shape is not recognised.
+- **MCP project configuration** (`.mcp.json`) is read for the ten most recent projects
+  only; older projects are reported as not read. Which servers were called at runtime
+  is not mapped yet.
+- **Run-state for agents that run under node** (Codex CLI, Gemini CLI, OpenClaw): a node
+  process is classified only when the argument directly after `node` is an absolute
+  script path, or launchd reports its pid. If any other node process is running, these
+  agents read `unknown (N node processes could not be classified)`, not `not-running`.
+- **Vigil's own processes** are this process and its descendants, plus the pids in
+  Vigil's pid files. A short-lived Vigil command started by an agent (for example
+  `ai-monitor --status`) is not in a pid file, so it can appear as that agent's child.
+- **Children of an agent** are listed `via parent`. A child that detaches from its parent
+  is no longer attributed.
+
+- **Implicit default-credential use is not detected.** Bare `aws`, `gcloud`, `ssh` and
+  `git` commands use default credentials without naming them, so they produce no
+  `touched` evidence.
+- **§7 is documentation, not observation.** The facts were read on 2026-11-30 from the
+  unversioned online documentation and were not tested against a running Claude Code.
+  Versions running on this machine that day: 2.1.212, 2.1.235, 2.1.332, 2.1.333.
+- **Deny rules and shell commands.** Documentation and reported behaviour disagree on
+  how far a deny rule covers shell commands. A deny rule is shown as an annotation and
+  never changes `reach`.
+- **Outside both controls.** MCP servers and hooks started by Claude Code run outside
+  its deny rules and its sandbox. Their reach is the unsandboxed rule of §6.
+- **Command masking** misses a secret passed positionally with no recognisable shape, or
+  under a name that does not look like a secret. An unquoted value ends at `;`, `&`, `|`
+  or `)`, which end it for the shell too. Masking is applied only to text about to be
+  returned, never to the whole table.
+- **Masking is frozen** (ruling 2026-12-02). It recognises GitHub, OpenAI/Anthropic and
+  Slack token prefixes, AWS key ids, a 40-character AWS secret (including after `=` and with
+  a leading `/`), PEM private-key blocks, and values in a secret position (flag, `NAME=value`,
+  header, user:password, URL userinfo and query). A new gap is fixed only if it leaks one of
+  those shapes or fails a generated test; otherwise it is recorded here or as an issue.
+  Not masked: an MCP server's name.
+  One override (ruling on PR #173): an MCP command string is parsed with a shell-aware
+  splitter, so a quoted header is one argument and keeps only its name; a string that
+  cannot be parsed shows its executable only.
+- **Stored commands contain unmasked secrets.** Masking happens when text is returned,
+  not when it is stored: the database holds commands as observed, including 56 on this
+  machine that contain a token or key id. Tracked for v0.3.0 (mask at write time).
+
+### How to run it
+
+```bash
+ai-monitor --start                 # the page is served by the dashboard
+open http://localhost:9081/agents  # paste the dashboard token when asked
+ai-monitor agents                  # the same list in the terminal
+ai-monitor agents claude-code      # one agent
+ai-monitor agents --json           # machine-readable
+```
+
+The page asks for the dashboard bearer token on first visit and keeps it for the browser
+tab only. The existing dashboard stays at `/`.
+
 ## Routing CLI agents through the proxy
 
 ```bash

@@ -452,6 +452,50 @@ paths:
                 items:
                   $ref: '#/components/schemas/APICall'
 
+  /api/agents:
+    get:
+      summary: List agents
+      description: |
+        Every AI agent on this machine with its run-state and coverage. Computed on
+        read; nothing is persisted. Response carries `schema_version` (currently 1).
+        Shape: docs/design/agent-surface.md section 4. Sent with `Cache-Control: no-store`
+        and without a CORS header.
+      tags: [Agents]
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Agent list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, generated_at, window, agents, credentials, mcp_servers, unattributed, status]
+  /api/agents/{id}:
+    get:
+      summary: Get one agent
+      description: |
+        One agent by id or alias. The id is compared against the computed set of ids
+        and aliases; it is never used as a path or in a query.
+      tags: [Agents]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown agent id
+        '200':
+          description: Agent detail
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, id, run_state, components, coverage, status]
   /api/stats:
     get:
       summary: Get aggregate stats
@@ -847,3 +891,5 @@ tags:
     description: Data export endpoints
   - name: AttackSurface
     description: Attack surface discovery, risk scoring, and permission audit (v0.2.2)
+  - name: Agents
+    description: Per-agent view (docs/design/agent-surface.md)

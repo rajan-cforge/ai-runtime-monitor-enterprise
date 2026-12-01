@@ -38,6 +38,11 @@ API_PATHS_THAT_MUST_401 = [
     "/api/x/../stats.html",
     "/api//stats",
     "/api/stats",
+    "/api/agents",
+    "/api/agents/claude-code",
+    "/api/agentsx",
+    "/api/agents.html",
+    "/api/agents/claude-code.html",
 ]
 
 
@@ -87,13 +92,27 @@ class TestApiAlwaysNeedsAToken:
 
 
 class TestOnlyTheAllowlistIsOpen:
-    @pytest.mark.parametrize("path", ["/", "/favicon.ico"])
+    @pytest.mark.parametrize("path", ["/", "/favicon.ico", "/agents", "/agents.js", "/agents.css"])
     def test_open_paths_do_not_need_a_token(self, server, path):
         assert _request(server + path) != 401
 
     @pytest.mark.parametrize(
         "path",
-        ["/x.html", "/dashboard.html", "/index.html", "/anything", "/.html", "//x.html", "//api/stats", "///api/stats"],
+        [
+            "/x.html",
+            "/dashboard.html",
+            "/index.html",
+            "/anything",
+            "/.html",
+            "//x.html",
+            "//api/stats",
+            "///api/stats",
+            "/agents.html",
+            "/agents.js.map",
+            "/agents/",
+            "/agents.css.bak",
+            "/agentsx",
+        ],
     )
     def test_other_non_api_paths_need_a_token(self, server, path):
         assert _request(server + path) == 401
@@ -101,7 +120,7 @@ class TestOnlyTheAllowlistIsOpen:
     def test_allowlist_is_exact_and_has_no_pattern(self):
         from claude_monitoring.dashboard_handler import OPEN_PATHS
 
-        assert frozenset({"/", "/favicon.ico"}) == OPEN_PATHS
+        assert frozenset({"/", "/favicon.ico", "/agents", "/agents.js", "/agents.css"}) == OPEN_PATHS
         assert not any(p.startswith("/api/") for p in OPEN_PATHS)
 
     def test_check_auth_source_has_no_suffix_or_prefix_exemption(self):

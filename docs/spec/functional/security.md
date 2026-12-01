@@ -91,8 +91,9 @@ status display never crashes the CLI on a permissions-broken token
 file; in that case the URL falls back to the token-less form.
 
 **Open paths (2026-12-01).** `DashboardHandler._check_auth` serves a path without a
-token only when it is an exact member of `dashboard_handler.OPEN_PATHS` (`/` and
-`/favicon.ico`). There is no suffix, prefix or pattern exemption, and a path under
+token only when it is an exact member of `dashboard_handler.OPEN_PATHS` (`/`,
+`/favicon.ico`, and the agent page's three data-free files: `/agents`, `/agents.js`,
+`/agents.css`). There is no suffix, prefix or pattern exemption, and a path under
 `/api/` is never open even if it were added to the set. Until this change, any path
 ending in `.html` skipped the token check. No route on `main` returned data that way,
 but only because `do_GET` rewrites prefix routes before the check. The two
@@ -101,6 +102,14 @@ remain exempt in `do_POST`, by exact match, as before. `DISABLE_DASHBOARD_AUTH=1
 remains the test-only opt-out. Guards: `tests/test_auth_open_paths.py` (behaviour,
 through the real handler) and the pinned hash of the `_check_auth` body in
 `tests/test_dashboard_p8F_run_scan_now.py`.
+**Agent page (`/agents`):** the page, its script and its stylesheet are served without
+a token, like `/`: they contain no data. `/api/agents` and `/api/agents/<id>` require the
+token through `_check_auth` → `verify_token`. The page takes the token from a form field
+and sends it only in the `Authorization` header. It keeps it in memory or
+`sessionStorage`, never in `localStorage`, a cookie or a URL, and clears it on a 401.
+The page is served with `Content-Security-Policy: default-src 'none'; script-src 'self';
+style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
+frame-ancestors 'none'`.
 
 ### 2.5 Sensitive data masking
 

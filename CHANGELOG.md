@@ -4,6 +4,107 @@
 
 ### Added
 
+- **Agent view: `/agents` and `ai-monitor agents` (PRs #169, #170, #173).** A new page beside the existing dashboard, and the same data in the terminal.
+
+  Vigil answers five questions for each AI agent on this Mac that is in its registry
+  (macOS only):
+
+  - **What it is** — its components (app, CLI, extension, helper, LaunchAgent), version, and
+    whether it is installed.
+  - **Is it running** — `running`, `not-running` or `unknown` with the reason.
+  - **What it can reach** — for Claude Code, the permission mode and the allow / ask / deny
+    rule counts per settings scope (managed, user, and the ten most recent projects);
+    macOS privacy grants read `unknown` because Vigil does not read TCC.db. Credentials in
+    reach are listed by name and location only (AWS profiles, SSH keys, gcloud configurations,
+    agent auth files). Vigil never reads, stores or shows a credential value.
+  - **What it is connected to** — MCP servers configured for Claude Code, Claude Desktop and
+    Cursor, with arguments redacted; plugins and hooks from Claude Code settings.
+  - **What it did** — counts from the last 7 days of activity Vigil already records, and for
+    each credential whether a recorded command or tool event referenced it. A credential is
+    `known-yes` (with evidence) or `unknown`; it is never reported as "not used".
+
+  Every cell is `known-yes`, `known-no` or `unknown` with a reason. The Coverage view shows,
+  per agent, how much of each answer is known.
+
+  **Known limits**
+
+  - **Vigil lists only agents in its registry. An AI app that is not in the registry is
+    not shown.** There is no sweep for unregistered apps in this build. An unregistered
+    LaunchAgent is shown only when its label contains an AI vendor word.
+  - **Installed** is `known-yes` only when an app bundle, a CLI install, or an extension
+    version with a manifest was found. A helper, an empty extension directory or a
+    LaunchAgent plist alone reads `unknown`. App bundles whose `Info.plist` cannot be read
+    are listed together as one `app:unreadable` entry, because without the bundle
+    identifier they cannot be matched to an agent.
+  - **Docker Desktop makes "not running" unknowable.** ✔ Docker Desktop's `cagent` process
+    has no readable executable, its direct parent is launchd, and launchd does not list
+    its pid under any label (checked 2026-12-01). Nothing but its own `argv[0]` says what
+    it is, and that is not trusted. While Docker Desktop runs, every agent that is not
+    running reads `unknown (1 of this user's processes could not be read)`.
+  - **A terminal app that launches an agent with no shell in between counts as an
+    application parent.** A child of it with no readable executable is then treated as part
+    of the terminal app, not as unreadable.
+  - **Not in this build:** the extension-manifest reader (extension permissions stay in the
+    legacy dashboard), and the switch of `/` to the new page. `/agents` ships beside the old
+    dashboard, which stays at `/`.
+  - **MCP argument redaction over-masks.** A value after `-H`, `-u`, `-e` or `-p`, a long
+    URL path segment containing a digit, and anything after `=` or `;` in a URL path are
+    masked and left out of the fingerprint. Two servers that differ only in such a value
+    share one node. A bare positional secret with no token shape is not recognised.
+  - **MCP project configuration** (`.mcp.json`) is read for the ten most recent projects
+    only; older projects are reported as not read. Which servers were called at runtime
+    is not mapped yet.
+  - **Run-state for agents that run under node** (Codex CLI, Gemini CLI, OpenClaw): a node
+    process is classified only when the argument directly after `node` is an absolute
+    script path, or launchd reports its pid. If any other node process is running, these
+    agents read `unknown (N node processes could not be classified)`, not `not-running`.
+  - **Vigil's own processes** are this process and its descendants, plus the pids in
+    Vigil's pid files. A short-lived Vigil command started by an agent (for example
+    `ai-monitor --status`) is not in a pid file, so it can appear as that agent's child.
+  - **Children of an agent** are listed `via parent`. A child that detaches from its parent
+    is no longer attributed.
+
+  - **Implicit default-credential use is not detected.** Bare `aws`, `gcloud`, `ssh` and
+    `git` commands use default credentials without naming them, so they produce no
+    `touched` evidence.
+  - **§7 is documentation, not observation.** The facts were read on 2026-11-30 from the
+    unversioned online documentation and were not tested against a running Claude Code.
+    Versions running on this machine that day: 2.1.212, 2.1.235, 2.1.332, 2.1.333.
+  - **Deny rules and shell commands.** Documentation and reported behaviour disagree on
+    how far a deny rule covers shell commands. A deny rule is shown as an annotation and
+    never changes `reach`.
+  - **Outside both controls.** MCP servers and hooks started by Claude Code run outside
+    its deny rules and its sandbox. Their reach is the unsandboxed rule of §6.
+  - **Command masking** misses a secret passed positionally with no recognisable shape, or
+    under a name that does not look like a secret. An unquoted value ends at `;`, `&`, `|`
+    or `)`, which end it for the shell too. Masking is applied only to text about to be
+    returned, never to the whole table.
+  - **Masking is frozen** (ruling 2026-12-02). It recognises GitHub, OpenAI/Anthropic and
+    Slack token prefixes, AWS key ids, a 40-character AWS secret (including after `=` and with
+    a leading `/`), PEM private-key blocks, and values in a secret position (flag, `NAME=value`,
+    header, user:password, URL userinfo and query). A new gap is fixed only if it leaks one of
+    those shapes or fails a generated test; otherwise it is recorded here or as an issue.
+    Not masked: an MCP server's name.
+    One override (ruling on PR #173): an MCP command string is parsed with a shell-aware
+    splitter, so a quoted header is one argument and keeps only its name; a string that
+    cannot be parsed shows its executable only.
+  - **Stored commands contain unmasked secrets.** Masking happens when text is returned,
+    not when it is stored: the database holds commands as observed, including 56 on this
+    machine that contain a token or key id. Tracked for v0.3.0 (mask at write time).
+
+  **How to run it**
+
+  ```bash
+  ai-monitor --start                 # the page is served by the dashboard
+  open http://localhost:9081/agents  # paste the dashboard token when asked
+  ai-monitor agents                  # the same list in the terminal
+  ai-monitor agents claude-code      # one agent
+  ai-monitor agents --json           # machine-readable
+  ```
+
+  The page asks for the dashboard bearer token on first visit and keeps it for the browser
+  tab only. The existing dashboard stays at `/`.
+
 - **P4.3 — runtime activity correlation (spec §7 + §7.1.1 amendment).** Host-based per-asset correlation against `api_calls`, surfaced through new `GET /api/asset/<id>/activity?window=24h|7d|30d` and a "Recent activity" section in the asset detail popover (PR #116). `attack_surface/activity/` new module: `expected_hosts.py` maps each discovery source to its expected destination-host set (or `None` for structural n/a — packages, MCP configs); `correlator.py::correlate_asset_activity` aggregates `api_calls` filtered on that whitelist + computes a new-host anomaly (last-24h ∖ prior-7d set-diff). Five-state `data_status` enum: `ok` / `correlatable_type_no_activity` / `asset_has_no_runtime_correlation` / `capture_off` / `asset_not_found`. The two no-data states are NEVER collapsed — Q8 rider, same Amendment-C discipline as §6.10 cve_status.
   - **Spec §7 source-honesty correction (§7.1.1 amendment, ratified Rajan 2026-06-12).** Spec §7.1 line 1007 referenced an `api_calls.process_id` column that has never existed (verified against `db.py:167-202` + the installed schema). Amendment Part (a) corrects the column reference; Part (b) ratifies host-based aggregation as v0.2.2's realized contract. PID-capture (Path B — adding `process_id` to the capture layer) is a C4 architecture change deferred to v0.3+ with its own privacy/security review.
   - **Q9 — `activity_recency` factor wired (was dormant).** Spec §6.1's 0.15-weight `activity_recency` factor was DDL'd-but-empty through PR #115 (empirical scan showed all rows at `activity_recency: 0`). Q9 ratification wires `risk/scoring.py::_compute_activity_recency` to read `last_seen_seconds` and map to spec §6.1 buckets (≤1h → 100, ≤24h → 80, ≤7d → 60, ≤30d → 30, else 0). Empirical band-migration table across the 1070-asset dev-machine scan: **3 band shifts (0.3%)** — Citi Shop + Okta Browser Plugin both LOW 32 → MEDIUM 44 (+12, recent activity bumps the band as designed), one Node openclaw asset LOW 34 → INFO 0 (-34, investigate as a tune-later carry-forward per §5a.3 — not a blocker, no 100-cap breach, no NULL-on-scored). Comfortably below the 25% structurally-alarming threshold Rajan set for the Q9 condition.

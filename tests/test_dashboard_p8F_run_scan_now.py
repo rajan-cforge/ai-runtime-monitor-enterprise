@@ -416,7 +416,7 @@ class TestCheckAuthExemptionTupleUnchanged:
     def test_open_paths_allowlist_is_pinned(self):
         from claude_monitoring.dashboard_handler import OPEN_PATHS
 
-        assert frozenset({"/", "/favicon.ico"}) == OPEN_PATHS, (
+        assert frozenset({"/", "/favicon.ico", "/agents", "/agents.js", "/agents.css"}) == OPEN_PATHS, (
             "M8/CF-4: the set of token-free paths changed. HALT trigger."
         )
 

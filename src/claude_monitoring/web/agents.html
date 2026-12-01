@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vigil — Agents</title>
+<link rel="stylesheet" href="/agents.css">
+</head>
+<body>
+<header>
+  <h1>Agents</h1>
+  <nav>
+    <a href="#/" id="nav-list">Agents</a>
+    <a href="#/coverage" id="nav-coverage">Coverage</a>
+    <a href="/">Dashboard</a>
+  </nav>
+</header>
+
+<form id="token-form" hidden>
+  <label for="token-input">Dashboard token</label>
+  <input id="token-input" type="password" autocomplete="off" spellcheck="false" required>
+  <button type="submit">Unlock</button>
+  <p class="hint">The token is in <code>~/claude_watch_output/.dashboard_token</code>. It is kept for this tab only.</p>
+  <p id="token-error" class="error" hidden></p>
+</form>
+
+<p id="notice" class="notice" hidden></p>
+
+<main>
+  <section id="view-list" hidden>
+    <p class="hint">What each agent is, whether it is running, what it can reach, and what it touched in the last 7 days.</p>
+    <table>
+      <thead><tr>
+        <th>Agent</th><th>State</th><th>Mode</th><th>Bypass flag</th>
+        <th>Credentials</th><th>MCP</th><th>Notable</th><th>Coverage</th>
+      </tr></thead>
+      <tbody id="list-body"></tbody>
+    </table>
+    <p id="list-unattributed" class="hint"></p>
+    <p class="hint registry-note">Vigil lists only agents in its registry. An AI app that is not in the registry is not shown.</p>
+    <ul id="list-status" class="status"></ul>
+  </section>
+
+  <section id="view-agent" hidden>
+    <p><a href="#/">&lsaquo; Agents</a></p>
+    <h2 id="agent-title"></h2>
+    <dl id="agent-facts"></dl>
+
+    <h3>What it is</h3>
+    <div id="agent-components"></div>
+
+    <h3>What it can do</h3>
+    <div id="agent-permissions"></div>
+
+    <h3>Credentials: in reach and touched</h3>
+    <p class="hint">In reach means the operating system lets this agent open it. Touched means a tool event or a command named it in the last 7 days. A reference is not proof of a read.</p>
+    <div id="agent-credentials"></div>
+
+    <h3>What it is connected to</h3>
+    <div id="agent-integrations"></div>
+
+    <h3>What it did (last 7 days)</h3>
+    <div id="agent-actions"></div>
+
+    <h3>Coverage</h3>
+    <ul id="agent-coverage" class="status"></ul>
+  </section>
+
+  <section id="view-coverage" hidden>
+    <p class="hint">full: nothing unknown. partial: some facts unknown. none: nothing known. Every cell that is not full says why.</p>
+    <table>
+      <thead><tr><th>Agent</th><th>Inventory</th><th>Permissions</th><th>Integrations</th><th>Actions</th></tr></thead>
+      <tbody id="coverage-body"></tbody>
+    </table>
+    <h3>Credentials</h3>
+    <div id="coverage-credentials"></div>
+    <h3>MCP servers</h3>
+    <div id="coverage-mcp"></div>
+    <p class="hint registry-note">Vigil lists only agents in its registry. An AI app that is not in the registry is not shown.</p>
+    <ul id="coverage-status" class="status"></ul>
+  </section>
+</main>
+
+<footer><span id="generated"></span></footer>
+<script src="/agents.js"></script>
+</body>
+</html>

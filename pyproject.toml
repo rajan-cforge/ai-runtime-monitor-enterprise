@@ -79,7 +79,7 @@ claude-watch = "claude_monitoring.watch:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-claude_monitoring = ["*.html"]
+claude_monitoring = ["*.html", "web/*"]
 
 [tool.setuptools_scm]
 fallback_version = "0.1.0"

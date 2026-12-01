@@ -2562,6 +2562,10 @@ def _dispatch_one_shot_modes(args) -> None:
 
 
 def main():
+    if sys.argv[1:2] == ["agents"]:  # `ai-monitor agents [id] [--json]`
+        from claude_monitoring.agents import cli as agents_cli
+
+        sys.exit(agents_cli.main(sys.argv[2:]))
     parser = argparse.ArgumentParser(description="AI Runtime Monitor — Full visibility into AI agent activity")
     parser.add_argument("--version", action="version", version=f"ai-monitor {_resolve_version()}")
     parser.add_argument("--start", action="store_true", help="Start monitoring and dashboard")
