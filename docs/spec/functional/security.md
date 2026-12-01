@@ -101,6 +101,14 @@ remain exempt in `do_POST`, by exact match, as before. `DISABLE_DASHBOARD_AUTH=1
 remains the test-only opt-out. Guards: `tests/test_auth_open_paths.py` (behaviour,
 through the real handler) and the pinned hash of the `_check_auth` body in
 `tests/test_dashboard_p8F_run_scan_now.py`.
+**Agent page (`/agents`):** the page, its script and its stylesheet are served without
+a token, like `/`: they contain no data. `/api/agents` and `/api/agents/<id>` require the
+token through `_check_auth` → `verify_token`. The page takes the token from a form field
+and sends it only in the `Authorization` header. It keeps it in memory or
+`sessionStorage`, never in `localStorage`, a cookie or a URL, and clears it on a 401.
+The page is served with `Content-Security-Policy: default-src 'none'; script-src 'self';
+style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none';
+frame-ancestors 'none'`.
 
 ### 2.5 Sensitive data masking
 

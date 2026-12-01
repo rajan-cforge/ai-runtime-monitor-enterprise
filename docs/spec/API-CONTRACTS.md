@@ -249,6 +249,27 @@ All three routes gated by the same `verify_token` path as every other `/api/*` r
 
 Safe-default flip contract (p8-D.a1.verdict.md §4): any of the following → PR flips to security-C4, HALT for Rajan human review — enable a production trigger path; add a token column to either table; store a real API token; add a new host to `scripts/check_privacy_no_telemetry.py` ALLOWED_HOSTNAMES.
 
+## 13.2 Agent surface (docs/design/agent-surface.md)
+
+- **`GET /api/agents`** — every agent with run-state and coverage, plus the shared
+  `credentials` and `mcp_servers` nodes. Envelope keys: `schema_version` (1),
+  `generated_at`, `window`, `agents`, `credentials`, `mcp_servers`, `unattributed`, `status`.
+- **`GET /api/agents/<id>`** — one agent by id or alias. `404 {"error": "unknown agent"}`
+  for an id that is not in the computed set. The id is only ever compared.
+
+Both routes are gated by the same `verify_token` path as every other `/api/*` route
+(`agents/api.py:dispatch` calls `DashboardHandler._check_auth` before collecting any
+data). Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and no
+`Access-Control-Allow-Origin`. A server error returns `500 {"error": "internal error"}`
+with no exception text.
+
+`status` names every section whose data is not available and why. An empty
+`credentials` or `mcp_servers` list means "none found" only when `status` has no entry
+for that section. As of the T4 skeleton, `permissions`, `credentials`, `mcp_servers`
+and `actions` are reported `unknown` there: their readers are not built yet.
+
+Static, token-free, data-free routes: `GET /agents`, `/agents.js`, `/agents.css`.
+
 ## 14. Future API changes
 
 These are explicitly out of scope for v0.2 but anticipated for future versions:

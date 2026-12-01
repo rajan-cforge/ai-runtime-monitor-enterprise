@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vigil — Agents</title>
+<link rel="stylesheet" href="/agents.css">
+</head>
+<body>
+<header>
+  <h1>Agents</h1>
+  <nav>
+    <a href="#/" id="nav-list">Agents</a>
+    <a href="#/coverage" id="nav-coverage">Coverage</a>
+    <a href="/legacy">Legacy dashboard</a>
+  </nav>
+</header>
+
+<form id="token-form" hidden>
+  <label for="token-input">Dashboard token</label>
+  <input id="token-input" type="password" autocomplete="off" spellcheck="false" required>
+  <button type="submit">Unlock</button>
+  <p class="hint">The token is in <code>~/claude_watch_output/.dashboard_token</code>. It is kept for this tab only.</p>
+  <p id="token-error" class="error" hidden></p>
+</form>
+
+<p id="notice" class="notice" hidden></p>
+
+<main>
+  <section id="view-list" hidden>
+    <table>
+      <thead><tr>
+        <th>Agent</th><th>Kind</th><th>Version</th><th>State</th>
+        <th>Inventory</th><th>Permissions</th><th>Integrations</th><th>Actions</th>
+      </tr></thead>
+      <tbody id="list-body"></tbody>
+    </table>
+    <ul id="list-status" class="status"></ul>
+  </section>
+
+  <section id="view-agent" hidden>
+    <p><a href="#/">&lsaquo; Agents</a></p>
+    <h2 id="agent-title"></h2>
+    <dl id="agent-facts"></dl>
+    <h3>What it is</h3>
+    <table><thead><tr><th>Kind</th><th>Name</th><th>Location</th><th>Join</th><th>Source</th></tr></thead>
+      <tbody id="agent-components"></tbody></table>
+    <h3>Running processes</h3>
+    <table><thead><tr><th>PID</th><th>Matched by</th><th>Executable</th></tr></thead>
+      <tbody id="agent-processes"></tbody></table>
+    <h3>Coverage</h3>
+    <ul id="agent-coverage" class="status"></ul>
+  </section>
+
+  <section id="view-coverage" hidden>
+    <table>
+      <thead><tr><th>Agent</th><th>Inventory</th><th>Permissions</th><th>Integrations</th><th>Actions</th></tr></thead>
+      <tbody id="coverage-body"></tbody>
+    </table>
+    <ul id="coverage-status" class="status"></ul>
+  </section>
+</main>
+
+<footer><span id="generated"></span></footer>
+<script src="/agents.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+:root { color-scheme: light dark; --fg: #1b1f24; --bg: #ffffff; --muted: #5d6673; --line: #d5dae1; --warn: #9a5b00; --ok: #1a7f37; --bad: #b42318; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e6e9ee; --bg: #14171b; --muted: #9aa4b1; --line: #2c333c; --warn: #e3a341; --ok: #4ac26b; --bad: #f47067; } }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 0 24px 40px; font: 14px/1.45 -apple-system, system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+header { display: flex; align-items: baseline; gap: 24px; padding: 18px 0 10px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 17px; margin: 8px 0; }
+h3 { font-size: 12px; margin: 22px 0 6px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+nav a { margin-right: 16px; }
+a { color: inherit; }
+table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+th { font-size: 12px; color: var(--muted); font-weight: 600; }
+td.mono, code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.reason { display: block; color: var(--muted); font-size: 12px; }
+.state-running, .level-full { color: var(--ok); }
+.state-unknown, .level-partial { color: var(--warn); }
+.level-none { color: var(--bad); }
+.tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; margin-left: 6px; }
+.status { list-style: none; padding: 0; margin: 16px 0 0; color: var(--muted); font-size: 12px; }
+.notice, .error { color: var(--bad); }
+form { margin: 24px 0; max-width: 460px; }
+input { width: 100%; padding: 6px 8px; margin: 6px 0; font: inherit; }
+button { padding: 6px 14px; font: inherit; }
+.hint { color: var(--muted); font-size: 12px; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 8px 0; }
+dt { color: var(--muted); }
+dd { margin: 0; }
+footer { margin-top: 28px; color: var(--muted); font-size: 12px; }

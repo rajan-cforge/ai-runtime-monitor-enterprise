@@ -139,6 +139,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         params = parse_qs(parsed.query)
+        if path == "/agents" or path.startswith(("/agents.", "/api/agents")):
+            from claude_monitoring.agents import api as agents_api  # auth: dispatch calls _check_auth
+
+            return agents_api.dispatch(self, path, params)
 
         routes = {
             "/": self._serve_dashboard,
