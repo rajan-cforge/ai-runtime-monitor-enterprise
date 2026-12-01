@@ -26,7 +26,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from claude_monitoring.agents.findings import ReadContext
-from claude_monitoring.agents.masking import MARK
+from claude_monitoring.agents.masking import MARK, mask_text
 from claude_monitoring.agents.model import Agent, tilde
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,8 @@ _KNOWN_PREFIX_RE = re.compile(r"^(gh[pousr]_|github_pat_|sk-|xox[abposr]-|AKIA|A
 _HEX_RE = re.compile(r"^[A-Fa-f0-9]{32,}$")
 _BASE64ISH_RE = re.compile(r"^[A-Za-z0-9+_=-]{20,}$")
 _UNPARSEABLE_URL = "[unparseable url]"
+_HEADER_FLAGS = frozenset({"-H", "--header"})
+_VALUE_FLAGS_RE = re.compile(r"^(-e|--env|-u|--user|--proxy-user)$")
 
 
 @dataclass(frozen=True)
@@ -119,39 +121,69 @@ def _redact_url(raw: str) -> tuple[str, str]:
     if not parts.scheme or not host:
         return _UNPARSEABLE_URL, _UNPARSEABLE_URL
     netloc = host + (f":{port}" if port else "")
-    identity = f"{parts.scheme}://{netloc}{parts.path}"
+    # A path segment can itself be a token (https://host/sse/<token>): mask it, so it is
+    # neither shown nor part of the identity.
+    path = "/".join(MARK if _token_shaped(segment) else segment for segment in parts.path.split("/"))
+    identity = f"{parts.scheme}://{netloc}{path}"
     names = [pair.split("=", 1)[0] for pair in parts.query.split("&") if pair]
     shown = identity + ("?" + "&".join(f"{name}={MARK}" for name in names) if names else "")
     return identity, shown
 
 
+def _header(value: str) -> str:
+    """A header argument reduced to its name: ``X-Api-Key: [masked]``."""
+    name = value.split(":", 1)[0].strip()
+    return f"{name}: {MARK}" if ":" in value and name else MARK
+
+
 def redact_args(args: list[str], home: Path) -> list[str]:
-    """Arguments safe to hash and to show: secret-like values replaced, everything else kept."""
+    """Arguments safe to hash and to show: secret-like values replaced, everything else kept.
+
+    Three layers. A value that follows a secret-named flag, or a header flag,
+    is replaced outright. A positional value with a token shape is replaced.
+    Every argument then passes through the generic ``mask_text``, which
+    catches ``NAME=value``, ``user:password``, JSON fragments and URLs.
+    """
     out: list[str] = []
-    secret_follows = False
+    pending: str | None = None  # "secret", "header" or "value": how to treat the next argument
     for raw in args:
         arg = raw.replace(str(home), "~")
-        if secret_follows:
+        if pending == "secret":
             out.append(MARK)
-            secret_follows = False
-            continue
-        if arg.startswith("-") and "=" in arg:
+        elif pending == "header":
+            out.append(_header(arg))
+        elif pending == "value":
+            out.append(MARK if ":" in arg and "://" not in arg and "=" not in arg else mask_text(arg))
+        elif arg.startswith("-") and "=" in arg:
             name, value = arg.split("=", 1)
-            hidden = bool(_SECRET_FLAG_RE.search(name)) or _token_shaped(value)
-            out.append(f"{name}={MARK}" if hidden else f"{name}={_positional(value)}")
-            continue
-        if arg.startswith("-"):
-            secret_follows = bool(_SECRET_FLAG_RE.search(arg))
+            if name in _HEADER_FLAGS:
+                out.append(f"{name}={_header(value)}")
+            elif _SECRET_FLAG_RE.search(name) or _token_shaped(value):
+                out.append(f"{name}={MARK}")
+            else:
+                out.append(f"{name}={_positional(value)}")
+        elif arg.startswith("-H") and len(arg) > 2 and not arg.startswith("--"):
+            out.append("-H" + _header(arg[2:]))
+        elif arg.startswith("-"):
             out.append(arg)
-            continue
-        out.append(_positional(arg))
+        else:
+            out.append(_positional(arg))
+        if pending is None and arg.startswith("-") and "=" not in arg:
+            if arg in _HEADER_FLAGS:
+                pending = "header"
+            elif _SECRET_FLAG_RE.search(arg):
+                pending = "secret"
+            elif _VALUE_FLAGS_RE.match(arg):
+                pending = "value"
+        else:
+            pending = None
     return out
 
 
 def _positional(value: str) -> str:
     if "://" in value:
         return _redact_url(value)[1]
-    return MARK if _token_shaped(value) else value
+    return MARK if _token_shaped(value) else mask_text(value)
 
 
 def _digest(parts: list[Any]) -> str:
@@ -179,7 +211,8 @@ def _definition(
         return None
     raw_args = entry.get("args")
     args = [a for a in raw_args if isinstance(a, str)] if isinstance(raw_args, list) else []
-    shown_command = command.replace(str(home), "~")
+    # A command string can carry its own arguments ("env TOKEN=x npx ..."): mask it too.
+    shown_command = " ".join(redact_args(command.replace(str(home), "~").split(" "), home))
     shown_args = redact_args(args, home)
     return McpDefinition(
         name, agent_id, scope, source, "stdio", _digest(["stdio", shown_command, shown_args]),

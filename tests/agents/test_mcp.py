@@ -304,3 +304,64 @@ class TestNoSecretAnywhere:
             if name in ("positional_b", "query_b"):
                 continue
             assert value not in blob, name
+
+
+class TestSecurityReviewFindings:
+    """Commit security review of 6102b10: secrets in header arguments, NAME=value arguments,
+    URL path segments and the command string itself."""
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["-H", "Authorization: Bearer PLANTED-hdr-arg-01"],
+            ["--header", "X-Api-Key: PLANTED-hdr-arg-02"],
+            ["--header=Authorization: Bearer PLANTED-hdr-arg-03"],
+            ["-HAuthorization:PLANTED-hdr-arg-04"],
+            ["API_KEY=PLANTED-env-arg-05"],
+            ["-e", "GITHUB_TOKEN=PLANTED-env-arg-06"],
+            ["--env", "DB_PASSWORD=PLANTED-env-arg-07"],
+            ["run", "--config", '{"token": "PLANTED-json-arg-08"}'],
+            ["-u", "user:PLANTED-userpass-09"],
+            ["https://u:PLANTED-url-arg-10@h.example/x"],
+        ],
+    )
+    def test_secret_bearing_arguments_are_masked(self, ctx, args):
+        a = defs(ctx, {"s": {"command": "srv", "args": args}})["s"]
+        blob = json.dumps(a.to_dict()) + repr(a)
+        assert "PLANTED" not in blob, a.args
+        other = [x.replace("PLANTED", "OTHERVAL") for x in args]
+        assert defs(ctx, {"s": {"command": "srv", "args": other}})["s"].id == a.id
+
+    def test_header_argument_keeps_the_header_name(self, ctx):
+        a = defs(ctx, {"s": {"command": "srv", "args": ["--header", "X-Api-Key: PLANTED-x"]}})["s"]
+        assert a.args == ["--header", "X-Api-Key: [masked]"]
+
+    def test_token_shaped_url_path_segment_is_masked_and_not_part_of_the_id(self, ctx):
+        tok_a = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bD1fPLANTED12"
+        tok_b = "zY9xW7vU5tS3rQ1pO9nM7lK5jI3hG1fOTHERVAL0"
+        a = defs(ctx, {"r": {"type": "sse", "url": f"https://mcp.example.com/sse/{tok_a}/events"}})["r"]
+        b = defs(ctx, {"r": {"type": "sse", "url": f"https://mcp.example.com/sse/{tok_b}/events"}})["r"]
+        assert a.id == b.id and a.url == "https://mcp.example.com/sse/[masked]/events"
+        c = defs(
+            ctx,
+            {"r": {"type": "sse", "url": "https://mcp.example.com/sse/ghp_PLANTEDpath000000000000000000000000000001"}},
+        )["r"]
+        assert "PLANTED" not in json.dumps(c.to_dict())
+
+    def test_ordinary_url_path_is_kept(self, ctx):
+        a = defs(ctx, {"r": {"type": "http", "url": "https://mcp.example.com/v1/organizations/acme-corp/servers"}})["r"]
+        assert a.url == "https://mcp.example.com/v1/organizations/acme-corp/servers"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "env API_TOKEN=PLANTED-cmd-01 npx server",
+            "srv --token PLANTED-cmd-02",
+            "srv --api-key=PLANTED-cmd-03",
+            "/opt/bin/srv ghp_PLANTEDcmd00000000000000000000000000000004",
+        ],
+    )
+    def test_secret_inside_the_command_string_is_masked(self, ctx, command):
+        a = defs(ctx, {"s": {"command": command}})["s"]
+        assert "PLANTED" not in json.dumps(a.to_dict()) + repr(a)
+        assert defs(ctx, {"s": {"command": command.replace("PLANTED", "OTHERVAL")}})["s"].id == a.id
