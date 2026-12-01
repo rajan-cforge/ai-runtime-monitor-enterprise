@@ -490,6 +490,10 @@ read: the Keychain service and account names for Claude Code's own login.
 - **Not in this build:** the extension-manifest reader (extension permissions stay in the
   legacy dashboard), and the switch of `/` to the new page. `/agents` ships beside the old
   dashboard, which stays at `/`.
+- **MCP argument redaction over-masks.** A value after `-H`, `-u`, `-e` or `-p`, a long
+  URL path segment containing a digit, and anything after `=` or `;` in a URL path are
+  masked and left out of the fingerprint. Two servers that differ only in such a value
+  share one node. A bare positional secret with no token shape is not recognised.
 - **MCP project configuration** (`.mcp.json`) is read for the ten most recent projects
   only; older projects are reported as not read. Which servers were called at runtime
   is not mapped yet.

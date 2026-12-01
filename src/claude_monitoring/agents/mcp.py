@@ -37,8 +37,6 @@ _KNOWN_PREFIX_RE = re.compile(r"^(gh[pousr]_|github_pat_|sk-|xox[abposr]-|AKIA|A
 _HEX_RE = re.compile(r"^[A-Fa-f0-9]{32,}$")
 _BASE64ISH_RE = re.compile(r"^[A-Za-z0-9+_=-]{20,}$")
 _UNPARSEABLE_URL = "[unparseable url]"
-_HEADER_FLAGS = frozenset({"-H", "--header"})
-_VALUE_FLAGS_RE = re.compile(r"^(-e|--env|-u|--user|--proxy-user)$")
 
 
 @dataclass(frozen=True)
@@ -110,6 +108,23 @@ def _token_shaped(value: str) -> bool:
     )
 
 
+_LONG_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~+-]{20,}$")
+
+
+def _path_segment(segment: str) -> str:
+    """One URL path segment, masked when it could be a credential.
+
+    Over-masking is accepted: a long segment with a digit (a token, a JWT, a
+    UUID, a long id) is masked, and so is anything after ``=`` or ``;``.
+    """
+    for separator in ("=", ";"):
+        if separator in segment:
+            return segment.split(separator, 1)[0] + separator + MARK
+    if _token_shaped(segment) or (_LONG_SEGMENT_RE.match(segment) and any(c.isdigit() for c in segment)):
+        return MARK
+    return segment
+
+
 def _redact_url(raw: str) -> tuple[str, str]:
     """Return (identity, shown) for a URL: scheme, host, port and path; never userinfo or query values."""
     try:
@@ -123,7 +138,7 @@ def _redact_url(raw: str) -> tuple[str, str]:
     netloc = host + (f":{port}" if port else "")
     # A path segment can itself be a token (https://host/sse/<token>): mask it, so it is
     # neither shown nor part of the identity.
-    path = "/".join(MARK if _token_shaped(segment) else segment for segment in parts.path.split("/"))
+    path = "/".join(_path_segment(segment) for segment in parts.path.split("/"))
     identity = f"{parts.scheme}://{netloc}{path}"
     names = [pair.split("=", 1)[0] for pair in parts.query.split("&") if pair]
     shown = identity + ("?" + "&".join(f"{name}={MARK}" for name in names) if names else "")
@@ -136,48 +151,80 @@ def _header(value: str) -> str:
     return f"{name}: {MARK}" if ":" in value and name else MARK
 
 
+def _user(value: str) -> str:
+    """``user:password`` reduced to ``user:[masked]``. Without a colon the whole value is masked."""
+    return value.split(":", 1)[0] + ":" + MARK if ":" in value else MARK
+
+
+def _env(value: str) -> str:
+    """``NAME=value`` reduced to ``NAME=[masked]``. A bare ``NAME`` passes a variable through and is kept."""
+    return value.split("=", 1)[0] + "=" + MARK if "=" in value else mask_text(value)
+
+
+_FOLLOWING = {
+    "-H": _header,
+    "--header": _header,
+    "-u": _user,
+    "--user": _user,
+    "--proxy-user": _user,
+    "-e": _env,
+    "--env": _env,
+}
+"""Flags whose next argument (or ``=value``) carries a secret in a known position."""
+_ATTACHED = (("-H", _header), ("-u", _user), ("-e", _env), ("-p", lambda value: MARK))
+"""Short flags that can carry their value attached: ``-uuser:pass``, ``-pSECRET``."""
+
+
+def _one_arg(arg: str) -> str:
+    """Redact one argument that is not the value of a preceding flag."""
+    if arg.startswith("-") and not arg.startswith("--"):
+        for flag, reduce in _ATTACHED:
+            if arg.startswith(flag) and len(arg) > len(flag):
+                rest = arg[len(flag) :]
+                return flag + "=" + reduce(rest[1:]) if rest.startswith("=") else flag + reduce(rest)
+    if arg.startswith("-") and "=" in arg:
+        name, value = arg.split("=", 1)
+        if name in _FOLLOWING:
+            return f"{name}={_FOLLOWING[name](value)}"
+        if _SECRET_FLAG_RE.search(name) or _token_shaped(value):
+            return f"{name}={MARK}"
+        return f"{name}={_positional(value)}"
+    if arg.startswith("-"):
+        return arg
+    return _positional(arg)
+
+
 def redact_args(args: list[str], home: Path) -> list[str]:
     """Arguments safe to hash and to show: secret-like values replaced, everything else kept.
 
-    Three layers. A value that follows a secret-named flag, or a header flag,
-    is replaced outright. A positional value with a token shape is replaced.
-    Every argument then passes through the generic ``mask_text``, which
-    catches ``NAME=value``, ``user:password``, JSON fragments and URLs.
+    A value in a known secret position is reduced by position, not by
+    guessing at its shape: after a secret-named flag it is replaced outright;
+    after a header flag only the header name is kept; after a user flag only
+    the user name; after an env flag only the variable name. A positional
+    value with a token shape is replaced, and every other positional value
+    passes through the generic ``mask_text``.
     """
     out: list[str] = []
-    pending: str | None = None  # "secret", "header" or "value": how to treat the next argument
+    reduce: Any = None
     for raw in args:
         arg = raw.replace(str(home), "~")
-        if pending == "secret":
-            out.append(MARK)
-        elif pending == "header":
-            out.append(_header(arg))
-        elif pending == "value":
-            out.append(MARK if ":" in arg and "://" not in arg and "=" not in arg else mask_text(arg))
-        elif arg.startswith("-") and "=" in arg:
-            name, value = arg.split("=", 1)
-            if name in _HEADER_FLAGS:
-                out.append(f"{name}={_header(value)}")
-            elif _SECRET_FLAG_RE.search(name) or _token_shaped(value):
-                out.append(f"{name}={MARK}")
-            else:
-                out.append(f"{name}={_positional(value)}")
-        elif arg.startswith("-H") and len(arg) > 2 and not arg.startswith("--"):
-            out.append("-H" + _header(arg[2:]))
-        elif arg.startswith("-"):
-            out.append(arg)
-        else:
-            out.append(_positional(arg))
-        if pending is None and arg.startswith("-") and "=" not in arg:
-            if arg in _HEADER_FLAGS:
-                pending = "header"
+        if reduce is not None:
+            out.append(reduce(arg))
+            reduce = None
+            continue
+        out.append(_one_arg(arg))
+        if arg.startswith("-") and "=" not in arg:
+            if arg in _FOLLOWING:
+                reduce = _FOLLOWING[arg]
             elif _SECRET_FLAG_RE.search(arg):
-                pending = "secret"
-            elif _VALUE_FLAGS_RE.match(arg):
-                pending = "value"
-        else:
-            pending = None
+                reduce = _mark
     return out
+
+
+def _mark(value: str) -> str:
+    """Replace a value outright."""
+    del value
+    return MARK
 
 
 def _positional(value: str) -> str:

@@ -365,3 +365,105 @@ class TestSecurityReviewFindings:
         a = defs(ctx, {"s": {"command": command}})["s"]
         assert "PLANTED" not in json.dumps(a.to_dict()) + repr(a)
         assert defs(ctx, {"s": {"command": command.replace("PLANTED", "OTHERVAL")}})["s"].id == a.id
+
+
+class TestGeneratedSecretsInMcpDefinitions:
+    """200 seeded secrets in every argument, URL and command form the redaction claims to cover.
+
+    No run of 8 characters of a secret may survive in the definition, and the
+    node id must not depend on the secret. Hand-picked examples kept missing
+    forms; this is the same guard the command masker has.
+    """
+
+    CHARSET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,}{:/+=_-.@%~"
+    ARG_FORMS = (
+        ["--token", "{s}"],
+        ["--api-key={s}"],
+        ["--client-secret", "{s}", "serve"],
+        ["-H", "Authorization: Bearer {s}"],
+        ["--header", "X-Api-Key: {s}"],
+        ["--header=X-Api-Key: {s}"],
+        ["-HX-Api-Key:{s}"],
+        ["-e", "SERVICE_TOKEN={s}"],
+        ["--env", "DB_PASSWORD={s}"],
+        ["-eSERVICE_TOKEN={s}"],
+        ["API_KEY={s}"],
+        ["-u", "admin:{s}"],
+        ["--user", "admin:{s}"],
+        ["-uadmin:{s}"],
+        ["--password={s}"],
+        ["-p{s}"],
+    )
+    URL_FORMS = (
+        "https://user:{u}@mcp.example.com/v1",
+        "https://mcp.example.com/v1?api_key={q}",
+        "https://mcp.example.com/v1?x=1&access_token={q}",
+        "https://mcp.example.com/v1?session={q}",
+    )
+    COMMAND_FORMS = ("env API_TOKEN={c} npx server", "srv --token {c}", "srv --api-key={c}", "srv -H Authorization:{c}")
+
+    @staticmethod
+    def _secrets(charset):
+        import random
+
+        rng = random.Random(20261202)
+        return ["".join(rng.choice(charset) for _ in range(rng.randint(12, 48))) for _ in range(200)]
+
+    @staticmethod
+    def _leak(secret, blob):
+        return next((secret[i : i + 8] for i in range(len(secret) - 7) if secret[i : i + 8] in blob), None)
+
+    def test_argument_forms(self, ctx):
+        failures = []
+        for secret in self._secrets(self.CHARSET):
+            for form in self.ARG_FORMS:
+                args = [a.format(s=secret) for a in form]
+                d = defs(ctx, {"s": {"command": "srv", "args": args}})["s"]
+                if self._leak(secret, json.dumps(d.to_dict()) + repr(d)):
+                    failures.append(" ".join(form))
+        assert not failures, f"{len(failures)} leaks; forms: {sorted(set(failures))}"
+
+    def test_argument_forms_do_not_change_the_id(self, ctx):
+        a, b = self._secrets(self.CHARSET)[:2]
+        changed = []
+        for form in self.ARG_FORMS:
+            one = defs(ctx, {"s": {"command": "srv", "args": [x.format(s=a) for x in form]}})["s"].id
+            two = defs(ctx, {"s": {"command": "srv", "args": [x.format(s=b) for x in form]}})["s"].id
+            if one != two:
+                changed.append(" ".join(form))
+        assert not changed, changed
+
+    def test_url_forms(self, ctx):
+        failures = []
+        for secret in self._secrets(self.CHARSET):
+            userinfo = "".join(c for c in secret if c not in "/@:%")
+            query = "".join(c for c in secret if c not in "&#%+")
+            for form in self.URL_FORMS:
+                planted = userinfo if "{u}" in form else query
+                d = defs(ctx, {"r": {"type": "http", "url": form.format(u=userinfo, q=query)}})["r"]
+                if len(planted) >= 8 and self._leak(planted, json.dumps(d.to_dict()) + repr(d)):
+                    failures.append(form)
+        assert not failures, f"{len(failures)} leaks; forms: {sorted(set(failures))}"
+
+    def test_token_shaped_url_path_segments(self, ctx):
+        import random
+        import uuid
+
+        rng = random.Random(7)
+        jwt = ".".join(
+            "".join(rng.choice("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") for _ in range(n))
+            for n in (20, 40, 30)
+        )
+        lower = "".join(rng.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(32))
+        for segment in (jwt, lower, str(uuid.UUID(int=rng.getrandbits(128))), "key=" + lower, "s;token=" + lower):
+            d = defs(ctx, {"r": {"type": "sse", "url": f"https://mcp.example.com/sse/{segment}/events"}})["r"]
+            assert not self._leak(segment.split("=")[-1], json.dumps(d.to_dict())), segment
+
+    def test_command_string_forms(self, ctx):
+        failures = []
+        for secret in self._secrets(self.CHARSET.replace(" ", "")):
+            for form in self.COMMAND_FORMS:
+                d = defs(ctx, {"s": {"command": form.format(c=secret)}})["s"]
+                if self._leak(secret, json.dumps(d.to_dict()) + repr(d)):
+                    failures.append(form)
+        assert not failures, f"{len(failures)} leaks; forms: {sorted(set(failures))}"
