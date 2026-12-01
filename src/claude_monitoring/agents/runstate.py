@@ -16,8 +16,9 @@ A process name is never used, and an argument list is never parsed:
 arguments are written by the process, so parsing them does not converge.
 
 "Not running" is reported only when nothing contradicts it (INV-C). It
-becomes ``unknown`` with the reason when a process of this user cannot be
-read, when launchd cannot settle a service agent, when the agent has no
+becomes ``unknown`` with the reason when the sweep is empty, when a process
+of this user has no readable executable and no readable ancestor to
+classify it by, when launchd cannot settle a service agent, when the agent has no
 install to match against, and, for an agent that runs under node, when at
 least one node process could not be classified.
 
@@ -155,7 +156,7 @@ def snapshot_processes() -> list[ProcessInfo] | None:
                     name=info.get("name") or "",
                     exe=info.get("exe") or "",
                     cmdline=tuple(info.get("cmdline") or ()),
-                    same_user=info.get("username") == me,
+                    same_user=same_user_or_unknown(info.get("username"), me),
                     started=float(info.get("create_time") or 0.0),
                 )
             )
@@ -163,6 +164,11 @@ def snapshot_processes() -> list[ProcessInfo] | None:
     except Exception as exc:  # the sweep is best-effort; the caller reports unknown
         logger.warning("process sweep failed: %s", type(exc).__name__)
         return None
+
+
+def same_user_or_unknown(username: str | None, me: str) -> bool:
+    """Whether a process is treated as this user's. An owner that cannot be read counts as this user's."""
+    return username is None or username == me
 
 
 def parse_launchctl_list(text: str) -> dict[str, int]:
@@ -264,6 +270,16 @@ def _match_by_path(proc: ProcessInfo, anchors: list[tuple[str, str]]) -> tuple[s
     return None
 
 
+def _has_readable_ancestor(proc: ProcessInfo, by_pid: dict[int, ProcessInfo]) -> bool:
+    """True when some ancestor of ``proc`` has a readable executable path."""
+    cursor, hops = proc.ppid, 0
+    while cursor in by_pid and hops < _MAX_PARENT_HOPS:
+        if by_pid[cursor].exe:
+            return True
+        cursor, hops = by_pid[cursor].ppid, hops + 1
+    return False
+
+
 def _match_launchd(
     agents: list[Agent],
     launchd_pids: dict[str, int] | None,
@@ -309,6 +325,8 @@ def compute_run_states(
     del ctx
     if procs is None:
         return {a.id: RunState(UNKNOWN, reason="process sweep failed") for a in agents}
+    if not procs:
+        return {a.id: RunState(UNKNOWN, reason="process sweep returned no processes") for a in agents}
 
     own = os.getpid() if self_pid is None else self_pid
     children: dict[int, list[int]] = {}
@@ -336,8 +354,16 @@ def compute_run_states(
             matched[proc.pid] = hit
         elif not proc.same_user:
             continue
-        elif not proc.exe and not (proc.cmdline and proc.cmdline[0].startswith("/")):
-            unreadable += 1
+        elif not proc.exe:
+            # No readable executable (ruling 2026-12-01). (a) argv[0] names an interpreter:
+            # an unclassified interpreter. (b) an ancestor has a readable executable: the
+            # process is classified by that ancestor (the parent pass below attributes it
+            # if the ancestor is an agent). (c) otherwise: unreadable.
+            argv0 = Path(proc.cmdline[0]).name if proc.cmdline else ""
+            if _NODE_FAMILY_RE.match(argv0):
+                opaque += 1
+            elif not is_interpreter(argv0) and not _has_readable_ancestor(proc, by_pid):
+                unreadable += 1
         elif _NODE_FAMILY_RE.match(Path(proc.exe).name) and script_argument(proc.cmdline) is None:
             opaque += 1
     doubts = _match_launchd(agents, launchd_pids, by_pid, excluded, matched)

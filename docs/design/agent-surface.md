@@ -474,6 +474,11 @@ read: the Keychain service and account names for Claude Code's own login.
 - **Vigil lists only agents in its registry. An AI app that is not in the registry is
   not shown.** There is no sweep for unregistered apps in this build. An unregistered
   LaunchAgent is shown only when its label contains an AI vendor word.
+- **Installed** is `known-yes` only when an app bundle, a CLI install, or an extension
+  version with a manifest was found. A helper, an empty extension directory or a
+  LaunchAgent plist alone reads `unknown`. App bundles whose `Info.plist` cannot be read
+  are listed together as one `app:unreadable` entry, because without the bundle
+  identifier they cannot be matched to an agent.
 - **Run-state for agents that run under node** (Codex CLI, Gemini CLI, OpenClaw): a node
   process is classified only when the argument directly after `node` is an absolute
   script path, or launchd reports its pid. If any other node process is running, these
@@ -523,6 +528,12 @@ These were not in the approved note. Each came from running T1 against this mach
    install was found for the agent; and, for agents that run under node, when at least
    one node process could not be classified. ✔ On this machine `npm run dev` and three
    `npx` MCP servers are unclassified, so Codex CLI and Gemini CLI read `unknown`.
+   A process with no readable executable is handled in three cases: if `argv[0]` names
+   an interpreter it is an unclassified interpreter; else if an ancestor has a readable
+   executable it is classified by that ancestor (✔ Docker's `cagent` on this machine);
+   else it is unreadable and agents read `unknown` with the count. An empty process sweep
+   reads `unknown` for every agent. A process whose owner cannot be read counts as this
+   user's.
 6. **No argument parsing** (ruling 2026-12-01). The only argument ever read is the one
    directly after an interpreter, and only as an absolute path. `argv0` (executable
    unreadable, absolute `argv[0]` under an anchor) is labelled `heuristic`. A LaunchAgent

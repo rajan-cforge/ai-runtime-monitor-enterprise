@@ -9,7 +9,7 @@ import pytest
 
 from claude_monitoring.agents import registry
 from claude_monitoring.agents.model import Tri
-from tests.agents.conftest import make_app, make_launch_agent
+from tests.agents.conftest import CLAUDE_EXT_ID, make_app, make_launch_agent
 
 
 def _by_id(agents):
@@ -281,3 +281,34 @@ class TestSecondReviewFindingsRegistry:
         agents = _by_id(registry.discover_agents(populated))
         assert agents["openclaw"].interpreter_hosted and agents["codex-cli"].interpreter_hosted
         assert not agents["claude-code"].interpreter_hosted and not agents["sculptor"].interpreter_hosted
+
+
+class TestFourthReviewFindingsRegistry:
+    def test_unreadable_bundle_is_listed_as_unknown_not_dropped(self, populated):
+        (populated.applications / "Cluely.app" / "Contents" / "Info.plist").write_bytes(b"\x00not a plist")
+        agents = _by_id(registry.discover_agents(populated))
+        entry = agents["app:unreadable"]
+        assert entry.known is False and entry.installed.state is Tri.UNKNOWN
+        assert entry.installed.reason == "1 app bundle could not be read"
+        assert [c.name for c in entry.components] == ["Cluely.app"]
+        assert "cluely" not in agents and "sculptor" in agents
+
+    def test_no_unreadable_entry_when_every_bundle_reads(self, populated):
+        assert "app:unreadable" not in _by_id(registry.discover_agents(populated))
+
+    def test_helper_alone_does_not_establish_an_install(self, machine):
+        helper = machine.home / ".codex/computer-use/Codex Computer Use.app/Contents/MacOS"
+        helper.mkdir(parents=True)
+        (helper / "SkyComputerUseService").write_text("")
+        agent = _by_id(registry.discover_agents(machine))["chatgpt-desktop"]
+        assert agent.installed.state is Tri.UNKNOWN and "helper" in agent.installed.reason
+
+    def test_empty_extension_directory_does_not_establish_an_install(self, machine):
+        ext = machine.home / "Library/Application Support/Google/Chrome/Default/Extensions" / CLAUDE_EXT_ID
+        ext.mkdir(parents=True)
+        agent = _by_id(registry.discover_agents(machine))["claude-in-chrome"]
+        assert agent.installed.state is Tri.UNKNOWN and agent.installed.reason
+
+    def test_extension_with_a_manifest_is_installed(self, populated):
+        agent = _by_id(registry.discover_agents(populated))["claude-in-chrome"]
+        assert agent.installed.state is Tri.YES and agent.version == "1.0.109"

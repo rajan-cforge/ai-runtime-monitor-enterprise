@@ -181,6 +181,7 @@ class _Draft:
     anchors: list[str] = field(default_factory=list)
     versions: list[str] = field(default_factory=list)
     launchd_programs: dict[str, str] = field(default_factory=dict)
+    extension_manifests: int = 0
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -211,13 +212,15 @@ def _path_version(path: Path) -> str | None:
     return path.name if _VERSION_RE.match(path.name) else None
 
 
-def _scan_apps(ctx: DiscoveryContext, drafts: dict[str, _Draft], by_bundle: dict[str, RegistryEntry]) -> None:
-    """Match app bundles to agents by bundle identifier. One bad bundle skips only itself."""
+def _scan_apps(ctx: DiscoveryContext, drafts: dict[str, _Draft], by_bundle: dict[str, RegistryEntry]) -> list[Path]:
+    """Match app bundles to agents by bundle identifier. Returns the bundles that could not be read."""
+    unreadable: list[Path] = []
     for app in sorted(Path(p) for p in ctx.expand("{apps}/*.app")):
         try:
             info = _read_plist(app / "Contents" / "Info.plist")
         except Exception as exc:  # per-item isolation: a corrupt plist must not hide the rest
-            logger.warning("skipping %s: %s", app.name, type(exc).__name__)
+            logger.warning("unreadable bundle %s: %s", app.name, type(exc).__name__)
+            unreadable.append(app)
             continue
         entry = by_bundle.get(str(info.get("CFBundleIdentifier") or ""))
         if entry is None:
@@ -233,6 +236,7 @@ def _scan_apps(ctx: DiscoveryContext, drafts: dict[str, _Draft], by_bundle: dict
                 draft.components.append(
                     Component("helper", helper.name, tilde(str(helper), ctx.home), JOIN_EXACT, "app bundle")
                 )
+    return unreadable
 
 
 def _scan_paths(ctx: DiscoveryContext, drafts: dict[str, _Draft]) -> None:
@@ -264,8 +268,9 @@ def _scan_paths(ctx: DiscoveryContext, drafts: dict[str, _Draft]) -> None:
                     )
                 )
                 for child in ctx.expand(ext_dir.replace("{", "{{").replace("}", "}}") + "/*"):
-                    if _VERSION_RE.match(Path(child).name):
+                    if _VERSION_RE.match(Path(child).name) and (Path(child) / "manifest.json").is_file():
                         draft.versions.append(Path(child).name.split("_")[0])
+                        draft.extension_manifests += 1
 
 
 def _launch_program(data: dict) -> tuple[str, str]:
@@ -397,6 +402,18 @@ def discovery_gaps(ctx: DiscoveryContext) -> list[str]:
     return gaps
 
 
+def _installed(draft: _Draft) -> TriValue:
+    """Installed is known-yes only when an app bundle, a CLI install, or an extension with a manifest was found."""
+    kinds = {c.kind for c in draft.components}
+    if kinds & {"app", "cli"} or draft.extension_manifests:
+        return _INSTALLED
+    if "extension" in kinds:
+        return TriValue(Tri.UNKNOWN, "an extension directory exists but holds no version with a manifest")
+    if "helper" in kinds:
+        return TriValue(Tri.UNKNOWN, "only a helper was found; the app itself was not")
+    return TriValue(Tri.UNKNOWN, "a LaunchAgent plist exists but no install was found")
+
+
 def discover_agents(ctx: DiscoveryContext, conn: sqlite3.Connection | None = None) -> list[Agent]:
     """Return every agent on the machine, sorted by id.
 
@@ -404,9 +421,25 @@ def discover_agents(ctx: DiscoveryContext, conn: sqlite3.Connection | None = Non
     discovery uses the filesystem only.
     """
     drafts: dict[str, _Draft] = {}
-    _scan_apps(ctx, drafts, {b: e for e in KNOWN_AGENTS for b in e.bundle_ids})
+    unreadable = _scan_apps(ctx, drafts, {b: e for e in KNOWN_AGENTS for b in e.bundle_ids})
     _scan_paths(ctx, drafts)
     extra = _scan_launch_agents(ctx, drafts)
+    if unreadable:
+        noun = "bundle" if len(unreadable) == 1 else "bundles"
+        extra.append(
+            Agent(
+                id="app:unreadable",
+                name="App bundles that could not be read",
+                kind="app",
+                known=False,
+                installed=TriValue(Tri.UNKNOWN, f"{len(unreadable)} app {noun} could not be read"),
+                components=[
+                    Component("app", app.name, tilde(str(app), ctx.home), JOIN_HEURISTIC, "unreadable Info.plist")
+                    for app in unreadable
+                ],
+                no_process_reason="the bundle could not be read, so it cannot be matched to an agent",
+            )
+        )
     if conn is not None:
         for step in (lambda: _add_asset_components(conn, drafts, ctx), lambda: extra.extend(_web_agents(conn))):
             try:
@@ -423,9 +456,7 @@ def discover_agents(ctx: DiscoveryContext, conn: sqlite3.Connection | None = Non
                 name=entry.name,
                 kind=entry.kind,
                 known=True,
-                installed=_INSTALLED
-                if draft.anchors or any(c.kind == "extension" for c in draft.components)
-                else TriValue(Tri.UNKNOWN, "a LaunchAgent plist exists but no install was found"),
+                installed=_installed(draft),
                 aliases=entry.aliases,
                 version=_highest(draft.versions),
                 components=draft.components,

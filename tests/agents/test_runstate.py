@@ -10,9 +10,13 @@ def _p(pid, exe, name="", ppid=1, cmdline=()):
     return ProcessInfo(pid=pid, ppid=ppid, name=name or exe.rsplit("/", 1)[-1], exe=exe, cmdline=tuple(cmdline))
 
 
+LAUNCHD = ProcessInfo(1, 0, "launchd", "/sbin/launchd", ("/sbin/launchd",), same_user=False)
+"""A sweep is never empty on a real machine. Tests that mean "nothing relevant is running" pass this."""
+
+
 def _states(populated, procs, self_pid=999_999):
     agents = registry.discover_agents(populated)
-    return runstate.compute_run_states(agents, procs, populated, self_pid=self_pid, launchd_pids={})
+    return runstate.compute_run_states(agents, procs or [LAUNCHD], populated, self_pid=self_pid, launchd_pids={})
 
 
 class TestExactJoin:
@@ -151,7 +155,7 @@ class TestReviewerFindingsRunState:
         return str(populated.home / ".local/share/claude/versions/2.1.333")
 
     def test_unreadable_same_user_process_makes_unmatched_agents_unknown(self, populated):
-        procs = [_p(10, self._claude(populated), name="2.1.333"), ProcessInfo(11, 1, "mystery", "", ())]
+        procs = [_p(10, self._claude(populated), name="2.1.333"), ProcessInfo(11, 0, "mystery", "", ())]
         states = _states(populated, procs)
         assert states["claude-code"].state == "running"
         assert states["sculptor"].state == "unknown" and "could not be read" in states["sculptor"].reason
@@ -165,10 +169,6 @@ class TestReviewerFindingsRunState:
         rs = _states(populated, [ProcessInfo(12, 1, "Sculptor", "", (argv0,))])["sculptor"]
         assert rs.state == "running" and rs.join == "heuristic"
         assert [(p.pid, p.via) for p in rs.processes] == [(12, "argv0")]
-
-    def test_empty_exe_with_unrelated_argv0_is_readable_enough(self, populated):
-        procs = [ProcessInfo(13, 1, "cagent", "", ("/Applications/Docker.app/Contents/Resources/bin/cagent",))]
-        assert _states(populated, procs)["sculptor"].state == "not-running"
 
     def test_interpreter_with_agent_path_as_data_argument_is_not_attributed(self, populated):
         py = "/usr/bin/python3"
@@ -194,14 +194,14 @@ class TestReviewerFindingsRunState:
 
     def test_missing_launchd_data_is_unknown_for_a_service_agent(self, populated):
         agents = registry.discover_agents(populated)
-        states = runstate.compute_run_states(agents, [], populated, self_pid=999_999, launchd_pids=None)
+        states = runstate.compute_run_states(agents, [LAUNCHD], populated, self_pid=999_999, launchd_pids=None)
         assert states["openclaw"].state == "unknown" and "launchd" in states["openclaw"].reason
         assert states["sculptor"].state == "not-running"
 
     def test_launchd_pid_missing_from_snapshot_is_unknown(self, populated):
         agents = registry.discover_agents(populated)
         states = runstate.compute_run_states(
-            agents, [], populated, self_pid=999_999, launchd_pids={"ai.openclaw.gateway": 5}
+            agents, [LAUNCHD], populated, self_pid=999_999, launchd_pids={"ai.openclaw.gateway": 5}
         )
         assert states["openclaw"].state == "unknown" and states["openclaw"].reason
 
@@ -215,7 +215,7 @@ class TestReviewerFindingsRunState:
 
     def test_launchd_says_no_pid_is_not_running(self, populated):
         agents = registry.discover_agents(populated)
-        states = runstate.compute_run_states(agents, [], populated, self_pid=999_999, launchd_pids={})
+        states = runstate.compute_run_states(agents, [LAUNCHD], populated, self_pid=999_999, launchd_pids={})
         assert states["openclaw"].state == "not-running"
 
     def test_argument_list_is_not_in_process_repr(self):
@@ -319,7 +319,7 @@ class TestApprovedReworkRunState:
             machine.home / "Library" / "LaunchAgents", "ai.openclaw.gateway", ["/gone/node", "/gone/x.js"]
         )
         agents = registry.discover_agents(machine)
-        states = runstate.compute_run_states(agents, [], machine, self_pid=999_999, launchd_pids={})
+        states = runstate.compute_run_states(agents, [LAUNCHD], machine, self_pid=999_999, launchd_pids={})
         assert states["openclaw"].state == "unknown"
         assert "no install" in states["openclaw"].reason
 
@@ -425,3 +425,59 @@ class TestVigilIdentityFromPidFiles:
         link = tmp_path / "monitor.pid"
         link.symlink_to(real)
         assert runstate.read_recorded_pids([link]) == []
+
+
+class TestEmptyExecutableRuling:
+    """Ruling 2026-12-01 on review finding 1: three cases for a process with no readable executable."""
+
+    def test_a_argv0_naming_an_interpreter_is_an_unclassified_interpreter(self, populated):
+        codex = str(populated.brew / "lib/node_modules/@openai/codex/bin/codex.js")
+        procs = [LAUNCHD, ProcessInfo(50, 1, "node", "", ("/opt/homebrew/bin/node", codex))]
+        states = _states(populated, procs)
+        assert states["codex-cli"].state == "unknown"
+        assert states["codex-cli"].reason == "1 node process could not be classified"
+        assert states["sculptor"].state == "not-running"
+
+    def test_a_applies_to_a_bare_interpreter_name_too(self, populated):
+        procs = [LAUNCHD, ProcessInfo(51, 1, "node", "", ("node", "server.js"))]
+        assert _states(populated, procs)["gemini-cli"].state == "unknown"
+
+    def test_b_readable_non_agent_ancestor_classifies_it_as_not_an_agent(self, populated):
+        """Docker's cagent: no executable path, but it descends from a readable non-agent process."""
+        docker = _p(60, "/Applications/Docker.app/Contents/MacOS/com.docker.backend", ppid=1)
+        cagent = ProcessInfo(61, 60, "cagent", "", ("/Applications/Docker.app/Contents/Resources/bin/cagent",))
+        states = _states(populated, [LAUNCHD, docker, cagent])
+        assert states["sculptor"].state == "not-running" and states["codex-cli"].state == "not-running"
+
+    def test_b_readable_agent_ancestor_attributes_it_via_parent(self, populated):
+        claude = str(populated.home / ".local/share/claude/versions/2.1.333")
+        procs = [LAUNCHD, _p(70, claude, name="2.1.333"), ProcessInfo(71, 70, "helper", "", ("helper",))]
+        rs = _states(populated, procs)["claude-code"]
+        assert {p.pid: p.via for p in rs.processes} == {70: "exe", 71: "parent"}
+
+    def test_b_walks_past_unreadable_ancestors(self, populated):
+        docker = _p(60, "/Applications/Docker.app/Contents/MacOS/com.docker.backend", ppid=1)
+        procs = [LAUNCHD, docker, ProcessInfo(61, 60, "a", "", ()), ProcessInfo(62, 61, "b", "", ("b",))]
+        assert _states(populated, procs)["sculptor"].state == "not-running"
+
+    def test_c_no_readable_ancestor_is_unreadable_and_carries_the_count(self, populated):
+        procs = [
+            LAUNCHD,
+            ProcessInfo(80, 0, "x", "", ("x",)),
+            ProcessInfo(81, 80, "y", "", ()),
+            ProcessInfo(82, 4040, "z", "", ()),
+        ]
+        states = _states(populated, procs)
+        assert states["sculptor"].state == "unknown"
+        assert states["sculptor"].reason == "3 of this user's processes could not be read"
+
+    def test_empty_sweep_reads_unknown_for_every_agent(self, populated):
+        agents = registry.discover_agents(populated)
+        states = runstate.compute_run_states(agents, [], populated, self_pid=999_999, launchd_pids={})
+        assert states and all(s.state == "unknown" and "no processes" in s.reason for s in states.values())
+
+    def test_process_with_unreadable_owner_counts_as_this_users(self):
+        """Finding 2: an owner that cannot be read is not evidence of another user."""
+        assert runstate.same_user_or_unknown(None, "me") is True
+        assert runstate.same_user_or_unknown("me", "me") is True
+        assert runstate.same_user_or_unknown("root", "me") is False

@@ -100,4 +100,5 @@ def populated(machine: DiscoveryContext) -> DiscoveryContext:
     for profile in ("Default", "Profile 1", "Profile 3"):
         ext = home / "Library" / "Application Support" / "Google" / "Chrome" / profile / "Extensions" / CLAUDE_EXT_ID
         (ext / "1.0.109_0").mkdir(parents=True)
+        (ext / "1.0.109_0" / "manifest.json").write_text("{}")
     return machine
