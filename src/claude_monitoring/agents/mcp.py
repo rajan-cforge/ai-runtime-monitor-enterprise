@@ -1,0 +1,286 @@
+"""MCP servers as shared nodes (design note section 1, revision 5 ruling).
+
+A name is not an identity: two servers called ``filesystem`` with
+different commands are different programs. The node id is
+``mcp:<name>#<fingerprint>``.
+
+For a command server the fingerprint covers the command and all its
+arguments, including paths and hostnames, because those define its reach.
+A value is replaced by a marker, before hashing and before display, only
+when it is secret-like: it follows a flag whose name looks like a secret
+(``--token x`` or ``--token=x``), or it has the shape of a token. For a
+URL server the fingerprint covers transport, scheme, host, port and path;
+userinfo and query values are redacted, and headers contribute their names
+only. Environment values and header values are never read.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from claude_monitoring.agents.findings import ReadContext
+from claude_monitoring.agents.masking import MARK
+from claude_monitoring.agents.model import Agent, tilde
+
+logger = logging.getLogger(__name__)
+
+MAX_PROJECTS = 10
+_SECRET_FLAG_RE = re.compile(r"(token|key|secret|password|passwd|auth|credential)", re.IGNORECASE)
+_KNOWN_PREFIX_RE = re.compile(r"^(gh[pousr]_|github_pat_|sk-|xox[abposr]-|AKIA|ASIA)")
+_HEX_RE = re.compile(r"^[A-Fa-f0-9]{32,}$")
+_BASE64ISH_RE = re.compile(r"^[A-Za-z0-9+_=-]{20,}$")
+_UNPARSEABLE_URL = "[unparseable url]"
+
+
+@dataclass(frozen=True)
+class McpDefinition:
+    """One configured MCP server, as one agent defines it in one place."""
+
+    name: str
+    agent_id: str
+    scope: str
+    source: str
+    transport: str
+    fingerprint: str
+    command: str | None = None
+    args: list[str] = field(default_factory=list)
+    url: str | None = None
+    env_var_names: list[str] = field(default_factory=list)
+    header_names: list[str] = field(default_factory=list)
+
+    @property
+    def id(self) -> str:
+        """The node id: name plus fingerprint."""
+        return f"mcp:{self.name}#{self.fingerprint}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialise for the API. Arguments are already redacted; env and header values were never read."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "fingerprint": self.fingerprint,
+            "agent_id": self.agent_id,
+            "scope": self.scope,
+            "source": self.source,
+            "transport": self.transport,
+            "command": self.command,
+            "args": list(self.args),
+            "url": self.url,
+            "env_var_names": list(self.env_var_names),
+            "header_names": list(self.header_names),
+        }
+
+
+@dataclass
+class ScanResult:
+    """What a scan of one agent's MCP configuration found."""
+
+    applies: bool
+    definitions: list[McpDefinition] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
+    """Shown paths of config files that exist but could not be read or parsed."""
+    projects_not_read: int = 0
+
+
+def runtime_only_id(name: str) -> str:
+    """The node id of a server seen at runtime that no configuration accounts for."""
+    return f"mcp:{name}#unknown"
+
+
+def _token_shaped(value: str) -> bool:
+    """A positional value that looks like a token: a known prefix, long hex, or mixed base64 of 20+."""
+    if "/" in value or value.startswith(("-", "~", ".")):
+        return False
+    if _KNOWN_PREFIX_RE.match(value) or _HEX_RE.match(value):
+        return True
+    return (
+        bool(_BASE64ISH_RE.match(value))
+        and any(c.isupper() for c in value)
+        and any(c.islower() for c in value)
+        and any(c.isdigit() for c in value)
+    )
+
+
+def _redact_url(raw: str) -> tuple[str, str]:
+    """Return (identity, shown) for a URL: scheme, host, port and path; never userinfo or query values."""
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+        host = parts.hostname
+    except ValueError:
+        return _UNPARSEABLE_URL, _UNPARSEABLE_URL
+    if not parts.scheme or not host:
+        return _UNPARSEABLE_URL, _UNPARSEABLE_URL
+    netloc = host + (f":{port}" if port else "")
+    identity = f"{parts.scheme}://{netloc}{parts.path}"
+    names = [pair.split("=", 1)[0] for pair in parts.query.split("&") if pair]
+    shown = identity + ("?" + "&".join(f"{name}={MARK}" for name in names) if names else "")
+    return identity, shown
+
+
+def redact_args(args: list[str], home: Path) -> list[str]:
+    """Arguments safe to hash and to show: secret-like values replaced, everything else kept."""
+    out: list[str] = []
+    secret_follows = False
+    for raw in args:
+        arg = raw.replace(str(home), "~")
+        if secret_follows:
+            out.append(MARK)
+            secret_follows = False
+            continue
+        if arg.startswith("-") and "=" in arg:
+            name, value = arg.split("=", 1)
+            hidden = bool(_SECRET_FLAG_RE.search(name)) or _token_shaped(value)
+            out.append(f"{name}={MARK}" if hidden else f"{name}={_positional(value)}")
+            continue
+        if arg.startswith("-"):
+            secret_follows = bool(_SECRET_FLAG_RE.search(arg))
+            out.append(arg)
+            continue
+        out.append(_positional(arg))
+    return out
+
+
+def _positional(value: str) -> str:
+    if "://" in value:
+        return _redact_url(value)[1]
+    return MARK if _token_shaped(value) else value
+
+
+def _digest(parts: list[Any]) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+
+
+def _definition(
+    name: str, entry: dict[str, Any], agent_id: str, scope: str, source: str, home: Path
+) -> McpDefinition | None:
+    """Build one definition. Environment and header values are not read: only their names."""
+    env = entry.get("env")
+    env_names = sorted(str(k) for k in env) if isinstance(env, dict) else []
+    url = entry.get("url")
+    if isinstance(url, str) and url:
+        transport = str(entry.get("type") or entry.get("transport") or "http")
+        identity, shown = _redact_url(url)
+        headers = entry.get("headers")
+        header_names = sorted(str(k) for k in headers) if isinstance(headers, dict) else []
+        return McpDefinition(
+            name, agent_id, scope, source, transport, _digest(["url", transport, identity]),
+            url=shown, env_var_names=env_names, header_names=header_names,
+        )  # fmt: skip
+    command = entry.get("command")
+    if not isinstance(command, str) or not command:
+        return None
+    raw_args = entry.get("args")
+    args = [a for a in raw_args if isinstance(a, str)] if isinstance(raw_args, list) else []
+    shown_command = command.replace(str(home), "~")
+    shown_args = redact_args(args, home)
+    return McpDefinition(
+        name, agent_id, scope, source, "stdio", _digest(["stdio", shown_command, shown_args]),
+        command=shown_command, args=shown_args, env_var_names=env_names,
+    )  # fmt: skip
+
+
+def _load(path: Path, shown: str, result: ScanResult) -> dict[str, Any] | None:
+    """Parse one config file. A missing file is not a gap; an unreadable or malformed one is."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        logger.warning("MCP config could not be read: %s", type(exc).__name__)
+        result.unreadable.append(shown)
+        return None
+    if not isinstance(data, dict):
+        result.unreadable.append(shown)
+        return None
+    return data
+
+
+def _collect(servers: object, agent_id: str, scope: str, source: str, home: Path, result: ScanResult) -> None:
+    if not isinstance(servers, dict):
+        return
+    for name in sorted(str(k) for k in servers):
+        entry = servers.get(name)
+        if isinstance(entry, dict):
+            definition = _definition(name, entry, agent_id, scope, source, home)
+            if definition is not None:
+                result.definitions.append(definition)
+
+
+def _scan_claude_code(agent: Agent, ctx: ReadContext, result: ScanResult) -> None:
+    home = ctx.home
+    path = home / ".claude.json"
+    shown = tilde(str(path), home) or str(path)
+    data = _load(path, shown, result)
+    wanted = list(ctx.projects[:MAX_PROJECTS])
+    result.projects_not_read = max(0, len(ctx.projects) - MAX_PROJECTS)
+    if data is not None:
+        _collect(data.get("mcpServers"), agent.id, "user", shown, home, result)
+        projects = data.get("projects")
+        if isinstance(projects, dict):
+            for project in wanted:
+                entry = projects.get(project)
+                if isinstance(entry, dict):
+                    scope = f"project:{tilde(project, home) or project}"
+                    _collect(entry.get("mcpServers"), agent.id, scope, shown, home, result)
+    for project in wanted:
+        file_path = Path(project) / ".mcp.json"
+        file_shown = tilde(str(file_path), home) or str(file_path)
+        file_data = _load(file_path, file_shown, result)
+        if file_data is not None:
+            scope = f"project:{tilde(project, home) or project}"
+            _collect(file_data.get("mcpServers"), agent.id, scope, file_shown, home, result)
+
+
+_SINGLE_FILE = {
+    "claude-desktop": "Library/Application Support/Claude/claude_desktop_config.json",
+    "cursor": ".cursor/mcp.json",
+}
+
+
+def scan_definitions(agent: Agent, ctx: ReadContext) -> ScanResult:
+    """Every MCP server one agent configures, at user and project scope."""
+    if agent.id == "claude-code":
+        result = ScanResult(applies=True)
+        _scan_claude_code(agent, ctx, result)
+        return result
+    relative = _SINGLE_FILE.get(agent.id)
+    if relative is None:
+        return ScanResult(applies=False)
+    result = ScanResult(applies=True)
+    path = ctx.home / relative
+    shown = tilde(str(path), ctx.home) or str(path)
+    data = _load(path, shown, result)
+    if data is not None:
+        _collect(data.get("mcpServers"), agent.id, "user", shown, ctx.home, result)
+    return result
+
+
+def attach_runtime(name: str, definitions: list[McpDefinition], session_cwd: str | None) -> tuple[str, str, str | None]:
+    """Decide which node a runtime call belongs to. Returns (node id, join, reason).
+
+    A runtime call carries only the server's name. ``definitions`` are the
+    calling agent's own. One distinct candidate is an exact join. Several
+    candidates are resolved only by the session's project, and that join is
+    heuristic. Anything else goes to the ``#unknown`` node with the reason.
+    A candidate is never picked silently.
+    """
+    candidates = [d for d in definitions if d.name == name]
+    ids = sorted({d.id for d in candidates})
+    if len(ids) == 1:
+        return ids[0], "exact", None
+    if not ids:
+        return runtime_only_id(name), "exact", "this agent has no configuration for a server of this name"
+    if session_cwd:
+        in_project = sorted({d.id for d in candidates if d.scope == f"project:{session_cwd}"})
+        if len(in_project) == 1:
+            return in_project[0], "heuristic", None
+    reason = f"{len(ids)} different servers are configured under this name and the session does not settle which"
+    return runtime_only_id(name), "exact", reason

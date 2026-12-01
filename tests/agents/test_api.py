@@ -358,6 +358,10 @@ WIRED_SECRETS = {
     "env_value": "PLANTED-wired-env-value-0005",
     "argv": "PLANTED-wired-argv-0006",
     "ssh": "PLANTED-wired-ssh-material-0007",
+    "mcp_arg": "PLANTED-wired-mcp-arg-0008",
+    "mcp_env": "PLANTED-wired-mcp-env-0009",
+    "mcp_query": "PLANTEDwiredMCPquery0010",
+    "mcp_header": "PLANTED-wired-mcp-header-0011",
 }
 
 
@@ -386,6 +390,23 @@ def wired(populated, tmp_path):
         "env": {"GITHUB_TOKEN": WIRED_SECRETS["env_value"]},
         "theme": "dark",
     }))  # fmt: skip
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {
+        "fs": {"command": "fs-server", "args": [str(home), "--token", WIRED_SECRETS["mcp_arg"]],
+               "env": {"FS_KEY": WIRED_SECRETS["mcp_env"]}},
+        "remote": {"type": "http", "url": f"https://mcp.example.com/v1?api_key={WIRED_SECRETS['mcp_query']}",
+                   "headers": {"Authorization": f"Bearer {WIRED_SECRETS['mcp_header']}"}},
+    }}))  # fmt: skip
+    (home / ".cursor").mkdir()
+    (home / ".cursor" / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fs": {"command": "other-fs-server"},
+                    "remote": {"type": "http", "url": "https://mcp.example.com/v1?api_key=x"},
+                }
+            }
+        )
+    )
     project = home / "Projects" / "x"
     (project / ".claude").mkdir(parents=True)
     (project / ".claude" / "settings.local.json").write_text(json.dumps({"permissions": {"defaultMode": "plan"}}))
@@ -575,3 +596,40 @@ class TestScopeRouteAndWording:
         )
         assert row["run_state"]["state"] == "unknown"
         assert row["run_state"]["reason"] == "1 process could not be read (Docker Desktop is a common cause)"
+
+
+class TestMcpThroughTheApi:
+    def test_list_has_mcp_nodes_with_agents_and_collision_flag(self, wired):
+        nodes = api.build_list(wired)["mcp_servers"]
+        fs = [n for n in nodes if n["name"] == "fs"]
+        assert len(fs) == 2 and all(n["name_collision"] for n in fs)
+        assert {tuple(n["agents"]) for n in fs} == {("claude-code",), ("cursor",)}
+        remote = [n for n in nodes if n["name"] == "remote"]
+        assert len(remote) == 1 and remote[0]["agents"] == ["claude-code", "cursor"] and not remote[0]["name_collision"]
+        assert remote[0]["url"] == "https://mcp.example.com/v1?api_key=[masked]"
+        assert remote[0]["header_names"] == ["Authorization"]
+        cc_fs = next(n for n in fs if n["agents"] == ["claude-code"])
+        assert cc_fs["args"] == ["~", "--token", "[masked]"] and cc_fs["env_var_names"] == ["FS_KEY"]
+
+    def test_detail_edges_reference_nodes_and_runtime_is_unknown(self, wired):
+        d = api.build_detail("claude-code", wired)
+        edges = {e["mcp_server_id"]: e for e in d["mcp_servers"]}
+        assert len(edges) == 2
+        for edge in edges.values():
+            assert edge["configured"] == {"state": "known-yes", "scope": "user", "source": "~/.claude.json"}
+            assert edge["seen_at_runtime"]["state"] == "unknown" and edge["seen_at_runtime"]["reason"]
+        assert set(d["entities"]["mcp_servers"]) == set(edges)
+        remote_id = next(i for i in edges if i.startswith("mcp:remote#"))
+        assert d["entities"]["mcp_servers"][remote_id]["shared_with"] == ["cursor"]
+
+    def test_agent_without_mcp_config_location_says_unknown_not_none(self, wired):
+        d = api.build_detail("sculptor", wired)
+        assert d["mcp_servers"] == [] and d["status"]["mcp_servers"]["state"] == "unknown"
+        assert "location is not known" in d["status"]["mcp_servers"]["reason"]
+        cc = api.build_detail("claude-code", wired)
+        assert "mcp_servers" not in cc["status"] and cc["status"]["mcp_runtime"]["state"] == "unknown"
+
+    def test_list_row_counts_mcp_servers(self, wired):
+        rows = {a["id"]: a for a in api.build_list(wired)["agents"]}
+        assert rows["claude-code"]["counts"]["mcp_servers"] == 2 and rows["cursor"]["counts"]["mcp_servers"] == 2
+        assert rows["sculptor"]["counts"]["mcp_servers"] is None
