@@ -467,3 +467,17 @@ class TestGeneratedSecretsInMcpDefinitions:
                 if self._leak(secret, json.dumps(d.to_dict()) + repr(d)):
                     failures.append(form)
         assert not failures, f"{len(failures)} leaks; forms: {sorted(set(failures))}"
+
+
+class TestMaskedPartsCount:
+    def test_counts_every_masked_argument_and_url_part(self, ctx):
+        d = defs(ctx, {
+            "plain": {"command": "srv", "args": ["--root", "/data"]},
+            "two": {"command": "srv", "args": ["--token", "x", "-H", "A: b", "--root", "/data"]},
+            "cmd": {"command": "srv --token x", "args": ["-u", "me:pw"]},
+            "url": {"type": "http", "url": "https://u:p@h.example/v1?a=1&b=2"},
+        })  # fmt: skip
+        assert d["plain"].masked_parts == 0 and d["plain"].to_dict()["masked_parts"] == 0
+        assert d["two"].masked_parts == 2
+        assert d["cmd"].masked_parts == 2
+        assert d["url"].masked_parts == 2

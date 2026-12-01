@@ -56,6 +56,15 @@ class McpDefinition:
     header_names: list[str] = field(default_factory=list)
 
     @property
+    def masked_parts(self) -> int:
+        """How many parts of the command, arguments or URL were masked.
+
+        Masked parts are left out of the fingerprint, so servers that differ
+        only in them share this node.
+        """
+        return sum(part.count(MARK) for part in [self.command or "", self.url or "", *self.args])
+
+    @property
     def id(self) -> str:
         """The node id: name plus fingerprint."""
         return f"mcp:{self.name}#{self.fingerprint}"
@@ -75,6 +84,7 @@ class McpDefinition:
             "url": self.url,
             "env_var_names": list(self.env_var_names),
             "header_names": list(self.header_names),
+            "masked_parts": self.masked_parts,
         }
 
 
