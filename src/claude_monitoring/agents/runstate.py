@@ -22,9 +22,12 @@ install to match against, and, for an agent that runs under node, when at
 least one node process could not be classified.
 
 Vigil's own processes are dropped before matching (INV-E): this process
-and its descendants, plus the pids Vigil itself recorded in its pid
-files, each accepted only if that process started before the file was
-written. Nothing a process puts in its arguments can exclude it.
+and its descendants, plus the pids Vigil recorded in its pid files. A
+recorded pid is accepted only if its process belongs to this user, runs
+the same executable as this process, started before the file was written,
+and is not itself a descendant of an agent. Nothing a process puts in its
+arguments can exclude it, and a pid file can never hide an agent's own
+executable.
 """
 
 from __future__ import annotations
@@ -82,6 +85,8 @@ def read_recorded_pids(pid_files: list[Path]) -> list[RecordedPid]:
     recorded: list[RecordedPid] = []
     for path in pid_files:
         try:
+            if path.is_symlink():
+                continue
             recorded.append(RecordedPid(int(path.read_text().strip()), path.stat().st_mtime))
         except (OSError, ValueError):
             continue
@@ -209,17 +214,25 @@ def is_interpreter(path: str) -> bool:
     return bool(_INTERPRETER_RE.match(Path(path).name))
 
 
-def _vigil_pids(recorded: list[RecordedPid], by_pid: dict[int, ProcessInfo]) -> set[int]:
-    """Recorded pids that still belong to the process that wrote them.
+def _vigil_pids(recorded: list[RecordedPid], by_pid: dict[int, ProcessInfo], own_exe: str) -> set[int]:
+    """Recorded pids that verifiably belong to this Vigil install.
 
-    A pid is reused after its process exits. The recorded pid counts only
-    if the process holding it now started before the pid file was written.
+    A pid file is writable by anything running as this user, and a pid is
+    reused after its process exits. A recorded pid counts only if the
+    process holding it now belongs to this user, runs the same executable
+    as this process (the install's interpreter), and started before the pid
+    file was written.
     """
-    return {
-        r.pid
-        for r in recorded
-        if r.pid in by_pid and 0.0 < by_pid[r.pid].started <= r.written_at + _PID_FILE_SLACK_SECONDS
-    }
+    if not own_exe:
+        return set()
+    out: set[int] = set()
+    for r in recorded:
+        proc = by_pid.get(r.pid)
+        if proc is None or not proc.same_user or proc.exe != own_exe:
+            continue
+        if 0.0 < proc.started <= r.written_at + _PID_FILE_SLACK_SECONDS:
+            out.add(r.pid)
+    return out
 
 
 def _subtree(roots: set[int], children: dict[int, list[int]]) -> set[int]:
@@ -305,8 +318,13 @@ def compute_run_states(
         children.setdefault(proc.ppid, []).append(proc.pid)
     anchors = sorted(((anc, a.id) for a in agents for anc in a.anchors), key=lambda t: len(t[0]), reverse=True)
     recorded = default_recorded_pids() if vigil_pids is None else vigil_pids
-    vigil = {pid for pid in _vigil_pids(recorded, by_pid) if _match_by_path(by_pid[pid], anchors) is None}
-    excluded = _subtree({own} | vigil, children)
+    own_exe = by_pid[own].exe if own in by_pid else ""
+    agent_roots = {p.pid for p in procs if _match_by_path(p, anchors) is not None}
+    under_agents = _subtree(agent_roots, children)
+    vigil = _vigil_pids(recorded, by_pid, own_exe) - under_agents
+    # This process's own descendants are excluded outright. A pid-file pid is weaker
+    # evidence, so an agent executable beneath one stays visible.
+    excluded = _subtree({own}, children) | (_subtree(vigil, children) - agent_roots)
 
     matched: dict[int, tuple[str, str]] = {}
     unreadable = opaque = 0

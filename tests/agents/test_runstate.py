@@ -333,8 +333,10 @@ class TestVigilIdentityFromPidFiles:
     def test_pid_file_process_and_its_children_are_excluded(self, populated):
         procs = [
             _p(20, self._claude(populated), name="2.1.333"),
-            ProcessInfo(21, 20, "Python", "/py", ("/py", "anything"), started=100.0),
+            ProcessInfo(21, 1, "Python", "/py", ("/py", "anything"), started=100.0),
+            ProcessInfo(999_999, 1, "Python", "/py", ("/py",), started=50.0),
             _p(22, "/usr/bin/mitmdump", ppid=21),
+            _p(23, "/bin/sh", ppid=22),
         ]
         agents = registry.discover_agents(populated)
         states = runstate.compute_run_states(
@@ -382,3 +384,44 @@ class TestVigilIdentityFromPidFiles:
 
         me = next(p for p in runstate.snapshot_processes() if p.pid == os.getpid())
         assert me.started > 0
+
+    def _run(self, populated, procs, recorded):
+        agents = registry.discover_agents(populated)
+        return runstate.compute_run_states(
+            agents, procs, populated, self_pid=999_999, launchd_pids={}, vigil_pids=recorded
+        )
+
+    def test_recorded_pid_running_another_executable_is_not_excluded(self, populated):
+        """An agent's child cannot hide by writing its own pid into Vigil's pid file."""
+        procs = [
+            ProcessInfo(999_999, 1, "Python", "/py", ("/py",), started=50.0),
+            _p(20, self._claude(populated), name="2.1.333"),
+            ProcessInfo(21, 20, "sh", "/bin/sh", ("/bin/sh",), started=100.0),
+        ]
+        states = self._run(populated, procs, [runstate.RecordedPid(21, 101.0)])
+        assert [p.pid for p in states["claude-code"].processes] == [20, 21]
+
+    def test_recorded_pid_that_descends_from_an_agent_is_not_excluded(self, populated):
+        procs = [
+            ProcessInfo(999_999, 1, "Python", "/py", ("/py",), started=50.0),
+            _p(20, self._claude(populated), name="2.1.333"),
+            ProcessInfo(21, 20, "Python", "/py", ("/py", "x"), started=100.0),
+        ]
+        states = self._run(populated, procs, [runstate.RecordedPid(21, 101.0)])
+        assert [p.pid for p in states["claude-code"].processes] == [20, 21]
+
+    def test_other_users_process_is_not_excluded_by_a_pid_file(self, populated):
+        procs = [
+            ProcessInfo(999_999, 1, "Python", "/py", ("/py",), started=50.0),
+            ProcessInfo(21, 1, "Python", "/py", ("/py",), same_user=False, started=100.0),
+            _p(22, self._claude(populated), name="2.1.333", ppid=21),
+        ]
+        states = self._run(populated, procs, [runstate.RecordedPid(21, 101.0)])
+        assert states["claude-code"].state == "running"
+
+    def test_symlinked_pid_file_is_ignored(self, tmp_path):
+        real = tmp_path / "elsewhere.pid"
+        real.write_text("4242")
+        link = tmp_path / "monitor.pid"
+        link.symlink_to(real)
+        assert runstate.read_recorded_pids([link]) == []

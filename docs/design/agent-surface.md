@@ -529,5 +529,8 @@ These were not in the approved note. Each came from running T1 against this mach
    attached because its program lies inside an agent's install, and not by registered
    label, is `heuristic`.
 7. **What counts as Vigil (INV-E).** This process and its descendants, plus the pids in
-   Vigil's own pid files, each accepted only if that process started before the file was
-   written (pids are reused).
+   Vigil's own pid files. A recorded pid is accepted only if its process belongs to this
+   user, runs the same executable as the reader, started before the file was written,
+   and is not a descendant of an agent. Limit: the pid files are writable by anything
+   running as this user, so a process that runs the same Python binary and rewrites a
+   pid file after starting could still exclude itself.
