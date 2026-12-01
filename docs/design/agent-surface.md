@@ -483,3 +483,21 @@ read: the Keychain service and account names for Claude Code's own login.
 - **Outside both controls.** MCP servers and hooks started by Claude Code run outside
   its deny rules and its sandbox. Their reach is the unsandboxed rule of §6.
 - **Command masking** misses a secret passed positionally or under an innocuous name.
+
+## Derived during implementation (needs ratification)
+
+These were not in the approved note. Each came from running T1 against this machine.
+
+1. **Script-path join.** When a process's executable is a generic interpreter (`node`,
+   `python`, `bun`, `deno`, `ruby`), it is matched to an agent if a script argument lies
+   under the agent's anchor. Labelled `exact`, `via: script`. Needed because Codex CLI,
+   Gemini CLI and OpenClaw all run under `node`.
+2. **launchd join.** ✔ The OpenClaw gateway rewrites its process title, so neither its
+   executable (`node`) nor its arguments show the script path. launchd itself reports the
+   pid for a label (`launchctl list`). A pid reported for a label that an agent claims
+   through an exact LaunchAgent component is matched, `exact`, `via: launchd`.
+3. **Web agent ids** are a slug of `browser_sessions.service`, which holds a display name
+   (`Claude Web`), not a host: `web:claude-web`, not `web:claude.ai`.
+4. **Unknown apps are not swept.** An unregistered `.app` is not listed: there is no
+   honest way to decide an arbitrary app is an AI agent. Unregistered LaunchAgents are
+   listed only when the label contains an AI vendor word, as `heuristic`.
