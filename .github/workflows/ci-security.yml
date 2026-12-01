@@ -63,6 +63,31 @@ jobs:
       #     `CurlAsyncHTTPClient`, classes mitmdump never instantiates.
       # ---------------------------------------------------------------
       # revisit when mitmproxy lifts tornado<=6.5.5 cap
+      #
+      # Tornado wave 3 (Rajan ruling 2026-11-30). REVIEW BY 2026-12-31.
+      # ---------------------------------------------------------------
+      # CVE-2026-116577  header parser quadratic time on obs-fold lines (fixed 6.6)
+      # CVE-2026-115927  chunked-body read does not yield between chunks (fixed 6.6)
+      # CVE-2026-116578  RedirectHandler target-URL substitution (fixed 6.6)
+      # CVE-2026-126347  triple-slash URL parsed as protocol-relative (fixed 6.6.1)
+      #
+      # Reason: tornado arrives only through mitmproxy, and the mitmproxy
+      # release in use caps tornado below the fixed versions, so Vigil
+      # cannot pin the fix directly.
+      #
+      # Reachability:
+      #   * Verified 2026-11-30 on mitmproxy 12.2.3: importing the
+      #     mitmdump entry point (`mitmproxy.tools.main`) and
+      #     `mitmproxy.tools.dump` leaves no `tornado` module in
+      #     `sys.modules`. Vigil shells out to `mitmdump` only.
+      #   * NOT verified: the same check on the mitmproxy version CI
+      #     resolves (CI installed tornado 6.5.10, so it is not 12.2.3),
+      #     and whether any mitmproxy addon Vigil loads imports tornado.
+      #
+      # Remove these four when tornado >= 6.6.1 is installable.
+      # Release requirement (not this change): make mitmproxy an optional
+      # extra so a default install carries no tornado at all.
+      # ---------------------------------------------------------------
       - run: |
           pip-audit --skip-editable --desc \
             --ignore-vuln PYSEC-2026-35 \
@@ -78,7 +103,11 @@ jobs:
             --ignore-vuln CVE-2026-49854 \
             --ignore-vuln CVE-2026-49853 \
             --ignore-vuln CVE-2026-49855 \
-            --ignore-vuln GHSA-pw6j-qg29-8w7f
+            --ignore-vuln GHSA-pw6j-qg29-8w7f \
+            --ignore-vuln CVE-2026-116577 \
+            --ignore-vuln CVE-2026-115927 \
+            --ignore-vuln CVE-2026-116578 \
+            --ignore-vuln CVE-2026-126347
 
   bandit:
     name: bandit (SAST)
