@@ -471,6 +471,19 @@ read: the Keychain service and account names for Claude Code's own login.
 
 ## Known limits
 
+- **Vigil lists only agents in its registry. An AI app that is not in the registry is
+  not shown.** There is no sweep for unregistered apps in this build. An unregistered
+  LaunchAgent is shown only when its label contains an AI vendor word.
+- **Run-state for agents that run under node** (Codex CLI, Gemini CLI, OpenClaw): a node
+  process is classified only when the argument directly after `node` is an absolute
+  script path, or launchd reports its pid. If any other node process is running, these
+  agents read `unknown (N node processes could not be classified)`, not `not-running`.
+- **Vigil's own processes** are this process and its descendants, plus the pids in
+  Vigil's pid files. A short-lived Vigil command started by an agent (for example
+  `ai-monitor --status`) is not in a pid file, so it can appear as that agent's child.
+- **Children of an agent** are listed `via parent`. A child that detaches from its parent
+  is no longer attributed.
+
 - **Implicit default-credential use is not detected.** Bare `aws`, `gcloud`, `ssh` and
   `git` commands use default credentials without naming them, so they produce no
   `touched` evidence.
@@ -496,23 +509,25 @@ These were not in the approved note. Each came from running T1 against this mach
    executable (`node`) nor its arguments show the script path. launchd itself reports the
    pid for a label (`launchctl list`). A pid reported for a label that an agent claims
    through an exact LaunchAgent component is matched, `exact`, `via: launchd`.
-3. **Web agent ids** are a slug of `browser_sessions.service`, which holds a display name
-   (`Claude Web`), not a host: `web:claude-web`, not `web:claude.ai`.
+3. **Web agent ids** are the site's host from the existing host map
+   (`BROWSER_AI_PATTERNS`): `web:claude.ai`. `browser_sessions.service` holds a display
+   name, which is never used as an id; the old `web:claude-web` form resolves as an
+   alias. A service with no host in the map is counted under one `web:unmapped` entry.
 4. **Unknown apps are not swept.** An unregistered `.app` is not listed: there is no
    honest way to decide an arbitrary app is an AI agent. Unregistered LaunchAgents are
    listed only when the label contains an AI vendor word, as `heuristic`.
-5. **Honest "not running".** `not-running` is reported only when nothing contradicts it.
-   It becomes `unknown` with the reason when one of this user's processes has no readable
-   executable; when launchd could not be asked about a service agent, or names a pid
-   that is missing or runs another program; and, for agents that are node packages
-   (Codex CLI, Gemini CLI, OpenClaw), when any node process hides its script. ✔ On this
-   machine that last case is permanent while `npm run dev` or an MCP server started by
-   `npx` is running, so Codex CLI and Gemini CLI read `unknown`, not `not-running`.
-6. **Heuristic process joins.** `argv0` (executable unreadable, absolute `argv[0]` under
-   an anchor) and `script-after-flags` (a path after interpreter flags, which may be a
-   flag's value) are labelled `heuristic`. A LaunchAgent attached because its program
-   lies inside an agent's install, and not by registered label, is `heuristic`.
-7. **What counts as Vigil (INV-E).** This process and its descendants, plus any process
-   of this user running the same interpreter binary with `-m claude_monitoring…` or with
-   this install's own console script. Limit: another program run by the same interpreter
-   binary under a module it names `claude_monitoring` would be excluded too.
+5. **Honest "not running"** (ruling 2026-12-01). `not-running` is reported only when
+   nothing contradicts it. It becomes `unknown` with the reason when one of this user's
+   processes has no readable executable; when launchd could not be asked about a
+   service agent, or names a pid that is missing or runs another program; when no
+   install was found for the agent; and, for agents that run under node, when at least
+   one node process could not be classified. ✔ On this machine `npm run dev` and three
+   `npx` MCP servers are unclassified, so Codex CLI and Gemini CLI read `unknown`.
+6. **No argument parsing** (ruling 2026-12-01). The only argument ever read is the one
+   directly after an interpreter, and only as an absolute path. `argv0` (executable
+   unreadable, absolute `argv[0]` under an anchor) is labelled `heuristic`. A LaunchAgent
+   attached because its program lies inside an agent's install, and not by registered
+   label, is `heuristic`.
+7. **What counts as Vigil (INV-E).** This process and its descendants, plus the pids in
+   Vigil's own pid files, each accepted only if that process started before the file was
+   written (pids are reused).

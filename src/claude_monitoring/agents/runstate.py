@@ -3,29 +3,28 @@
 Joins from a process to an agent, strongest first:
 
 - ``exe``: the executable lies at or under one of the agent's anchors.
-- ``script``: the executable is a generic interpreter and its script,
-  the argument directly after the interpreter (symlinks resolved), lies
-  under an anchor.
-- ``script-after-flags``: as above, but interpreter flags come first. A
-  flag can take a value (``--require <file>``), so the path may be a flag
-  value and not the script. Labelled heuristic.
+- ``script``: the executable is a generic interpreter and the argument
+  directly after it is an absolute path under an anchor (symlinks
+  resolved). No other argument is ever interpreted.
 - ``launchd``: launchd reports this pid for a label the agent claims, and
   the pid is running that job's program.
 - ``argv0``: the executable path is unreadable and ``argv[0]`` is an
-  absolute path under an anchor. Labelled heuristic: ``argv[0]`` can be set
-  by the process.
+  absolute path under an anchor. Labelled heuristic.
 - ``parent``: a descendant of a process matched by one of the above.
 
-A process name is never used: Claude Code's process name is its version
-string, and "Cursor" is a substring of an Apple system service.
+A process name is never used, and an argument list is never parsed:
+arguments are written by the process, so parsing them does not converge.
 
-Vigil's own processes, and everything they start, are dropped before
-matching (INV-E). A process counts as Vigil only on facts it cannot fake
-by choosing its arguments: it is this process, or it runs this very
-interpreter with ``-m claude_monitoring`` or with this install's own
-console script as the script. Vigil-looking text anywhere else in an
-argument list excludes nothing, so a process cannot hide by naming itself. When the evidence cannot support "not running", the
-state is ``unknown`` with the reason (INV-C).
+"Not running" is reported only when nothing contradicts it (INV-C). It
+becomes ``unknown`` with the reason when a process of this user cannot be
+read, when launchd cannot settle a service agent, when the agent has no
+install to match against, and, for an agent that runs under node, when at
+least one node process could not be classified.
+
+Vigil's own processes are dropped before matching (INV-E): this process
+and its descendants, plus the pids Vigil itself recorded in its pid
+files, each accepted only if that process started before the file was
+written. Nothing a process puts in its arguments can exclude it.
 """
 
 from __future__ import annotations
@@ -34,7 +33,6 @@ import logging
 import os
 import re
 import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,12 +48,10 @@ UNKNOWN = "unknown"
 _INTERPRETER_RE = re.compile(r"^(node|bun|deno|ruby|python)[\d.]*$", re.IGNORECASE)
 _NODE_FAMILY_RE = re.compile(r"^(node|bun|deno)[\d.]*$", re.IGNORECASE)
 """Every interpreter-hosted agent in the registry is a node package, so only an
-opaque process of this family can be one of them in disguise."""
-_PYTHON_VALUE_FLAGS = frozenset({"-X", "-W"})
-_VIGIL_SCRIPT_NAMES = ("ai-monitor", "claude-watch")
-_VIGIL_MODULE = "claude_monitoring"
+unclassified process of this family can be one of them."""
+_PID_FILE_SLACK_SECONDS = 2.0
 _MAX_PARENT_HOPS = 64
-_HEURISTIC_VIAS = frozenset({"argv0", "script-after-flags"})
+_HEURISTIC_VIAS = frozenset({"argv0"})
 
 
 @dataclass(frozen=True)
@@ -69,35 +65,38 @@ class ProcessInfo:
     cmdline: tuple[str, ...] = field(default=(), repr=False)
     """Kept out of ``repr``: an argument list can contain secrets."""
     same_user: bool = True
+    started: float = 0.0
+    """Process start time, seconds since the epoch. 0.0 when unknown."""
 
 
 @dataclass(frozen=True)
-class VigilIdentity:
-    """The facts that identify this Vigil install's own processes."""
+class RecordedPid:
+    """A pid Vigil wrote to one of its pid files, and when the file was written."""
 
-    interpreter: str
-    """Resolved path of the Python interpreter this install runs under."""
-    scripts: frozenset[str]
-    """Resolved paths of this install's console scripts."""
+    pid: int
+    written_at: float
 
 
-def default_vigil_identity() -> VigilIdentity:
-    """The identity of the running install: its interpreter and the console scripts beside it.
+def read_recorded_pids(pid_files: list[Path]) -> list[RecordedPid]:
+    """Read Vigil's pid files. A missing or malformed file contributes nothing."""
+    recorded: list[RecordedPid] = []
+    for path in pid_files:
+        try:
+            recorded.append(RecordedPid(int(path.read_text().strip()), path.stat().st_mtime))
+        except (OSError, ValueError):
+            continue
+    return recorded
 
-    The interpreter is taken from the process table's view of this very
-    process, because that is what other processes are compared against. On
-    a macOS framework Python it differs from ``realpath(sys.executable)``.
-    """
-    interpreter = os.path.realpath(sys.executable)
+
+def default_recorded_pids() -> list[RecordedPid]:
+    """The pids recorded by this install's monitor and proxy."""
     try:
-        import psutil
+        from claude_monitoring.lifecycle import get_monitor_pid_file, get_proxy_pid_file
 
-        interpreter = psutil.Process().exe() or interpreter
-    except Exception as exc:  # fall back to the resolved sys.executable
-        logger.warning("could not read own executable: %s", type(exc).__name__)
-    bin_dir = Path(sys.executable).parent
-    scripts = frozenset(os.path.realpath(bin_dir / name) for name in _VIGIL_SCRIPT_NAMES)
-    return VigilIdentity(interpreter=interpreter, scripts=scripts)
+        return read_recorded_pids([get_monitor_pid_file(), get_proxy_pid_file()])
+    except Exception as exc:  # no pid files is the normal case when the monitor is stopped
+        logger.warning("could not read pid files: %s", type(exc).__name__)
+        return []
 
 
 @dataclass(frozen=True)
@@ -142,7 +141,7 @@ def snapshot_processes() -> list[ProcessInfo] | None:
 
         me = psutil.Process().username()
         out: list[ProcessInfo] = []
-        for proc in psutil.process_iter(["pid", "ppid", "name", "exe", "cmdline", "username"]):
+        for proc in psutil.process_iter(["pid", "ppid", "name", "exe", "cmdline", "username", "create_time"]):
             info = proc.info
             out.append(
                 ProcessInfo(
@@ -152,6 +151,7 @@ def snapshot_processes() -> list[ProcessInfo] | None:
                     exe=info.get("exe") or "",
                     cmdline=tuple(info.get("cmdline") or ()),
                     same_user=info.get("username") == me,
+                    started=float(info.get("create_time") or 0.0),
                 )
             )
         return out
@@ -192,21 +192,15 @@ def _owner_of(path: str, anchors: list[tuple[str, str]]) -> str | None:
     return None
 
 
-def script_argument(cmdline: tuple[str, ...]) -> tuple[str, bool] | None:
-    """The script an interpreter was started with, symlinks resolved, and whether that is certain.
+def script_argument(cmdline: tuple[str, ...]) -> str | None:
+    """The script an interpreter runs, when it can be read without interpretation.
 
-    Certain means the path is the argument directly after the interpreter.
-    When flags come first, the first path-shaped argument is returned as
-    uncertain: it may be a flag's value. ``None`` means the script cannot
-    be determined (no arguments, a rewritten title, or a relative path).
+    Only the argument directly after the interpreter counts, and only when
+    it is an absolute path. Anything else (flags first, a rewritten title,
+    a relative path, no arguments) returns ``None``: unclassified.
     """
-    if len(cmdline) < 2:
-        return None
-    if not cmdline[1].startswith("-"):
-        return (os.path.realpath(cmdline[1]), True) if cmdline[1].startswith("/") else None
-    for arg in cmdline[2:]:
-        if arg.startswith("/"):
-            return os.path.realpath(arg), False
+    if len(cmdline) >= 2 and cmdline[1].startswith("/"):
+        return os.path.realpath(cmdline[1])
     return None
 
 
@@ -215,28 +209,17 @@ def is_interpreter(path: str) -> bool:
     return bool(_INTERPRETER_RE.match(Path(path).name))
 
 
-def _python_module(cmdline: tuple[str, ...]) -> str | None:
-    """The module of ``python [options] -m <module>``, or ``None``."""
-    index = 1
-    while index < len(cmdline):
-        arg = cmdline[index]
-        if arg == "-m":
-            return cmdline[index + 1] if index + 1 < len(cmdline) else None
-        if not arg.startswith("-"):
-            return None
-        index += 2 if arg in _PYTHON_VALUE_FLAGS else 1
-    return None
+def _vigil_pids(recorded: list[RecordedPid], by_pid: dict[int, ProcessInfo]) -> set[int]:
+    """Recorded pids that still belong to the process that wrote them.
 
-
-def _is_vigil(proc: ProcessInfo, vigil: VigilIdentity) -> bool:
-    """True only for this install's own entry points, run by this install's interpreter."""
-    if not proc.same_user or not proc.exe or proc.exe != vigil.interpreter:
-        return False
-    module = _python_module(proc.cmdline)
-    if module is not None:
-        return module.split(".")[0] == _VIGIL_MODULE
-    script = script_argument(proc.cmdline)
-    return script is not None and script[1] and script[0] in vigil.scripts
+    A pid is reused after its process exits. The recorded pid counts only
+    if the process holding it now started before the pid file was written.
+    """
+    return {
+        r.pid
+        for r in recorded
+        if r.pid in by_pid and 0.0 < by_pid[r.pid].started <= r.written_at + _PID_FILE_SLACK_SECONDS
+    }
 
 
 def _subtree(roots: set[int], children: dict[int, list[int]]) -> set[int]:
@@ -257,9 +240,9 @@ def _match_by_path(proc: ProcessInfo, anchors: list[tuple[str, str]]) -> tuple[s
         if owner is not None:
             return owner, "exe"
         if is_interpreter(proc.exe) and (script := script_argument(proc.cmdline)):
-            owner = _owner_of(script[0], anchors)
+            owner = _owner_of(script, anchors)
             if owner is not None:
-                return owner, "script" if script[1] else "script-after-flags"
+                return owner, "script"
         return None
     if proc.cmdline and proc.cmdline[0].startswith("/"):
         owner = _owner_of(proc.cmdline[0], anchors)
@@ -301,13 +284,14 @@ def compute_run_states(
     ctx: DiscoveryContext,
     self_pid: int | None = None,
     launchd_pids: dict[str, int] | None = None,
-    vigil: VigilIdentity | None = None,
+    vigil_pids: list[RecordedPid] | None = None,
 ) -> dict[str, RunState]:
     """Return a run-state for every agent. No agent is ever left without one.
 
     ``launchd_pids`` is label -> pid as reported by launchd, or ``None`` when
-    launchd could not be asked. ``ctx`` is accepted so callers pass one
-    context to discovery and run-state alike.
+    launchd could not be asked. ``vigil_pids`` are the pids Vigil recorded
+    in its pid files; by default they are read from this install. ``ctx`` is
+    accepted so callers pass one context to discovery and run-state alike.
     """
     del ctx
     if procs is None:
@@ -320,9 +304,9 @@ def compute_run_states(
         by_pid[proc.pid] = proc
         children.setdefault(proc.ppid, []).append(proc.pid)
     anchors = sorted(((anc, a.id) for a in agents for anc in a.anchors), key=lambda t: len(t[0]), reverse=True)
-    identity = vigil or default_vigil_identity()
-    vigil_pids = {p.pid for p in procs if _is_vigil(p, identity) and _match_by_path(p, anchors) is None}
-    excluded = _subtree({own} | vigil_pids, children)
+    recorded = default_recorded_pids() if vigil_pids is None else vigil_pids
+    vigil = {pid for pid in _vigil_pids(recorded, by_pid) if _match_by_path(by_pid[pid], anchors) is None}
+    excluded = _subtree({own} | vigil, children)
 
     matched: dict[int, tuple[str, str]] = {}
     unreadable = opaque = 0
@@ -366,14 +350,16 @@ def compute_run_states(
         if direct:
             join = JOIN_HEURISTIC if all(p.via in _HEURISTIC_VIAS for p in direct) else JOIN_EXACT
             states[agent.id] = RunState(RUNNING, join=join, processes=sorted(found[agent.id], key=lambda p: p.pid))
-        elif not agent.anchors and not agent.launchd_programs:
-            states[agent.id] = RunState(UNKNOWN, reason=agent.no_process_reason or "no process anchor for this agent")
+        elif not agent.anchors:
+            reason = agent.no_process_reason or "no install was found, so there is nothing to match processes against"
+            states[agent.id] = RunState(UNKNOWN, reason=reason)
         elif agent.id in doubts:
             states[agent.id] = RunState(UNKNOWN, reason=doubts[agent.id])
         elif unreadable:
             states[agent.id] = RunState(UNKNOWN, reason=f"{unreadable} of this user's processes could not be read")
         elif opaque > 0 and agent.interpreter_hosted:
-            reason = f"{opaque} node processes do not show which script they run"
+            noun = "process" if opaque == 1 else "processes"
+            reason = f"{opaque} node {noun} could not be classified"
             states[agent.id] = RunState(UNKNOWN, reason=reason)
         else:
             states[agent.id] = RunState(NOT_RUNNING)

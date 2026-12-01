@@ -149,9 +149,9 @@ class TestDatabaseBackedParts:
         c.executemany(
             "INSERT INTO browser_sessions (service, visit_time) VALUES (?, ?)",
             [
-                ("claude.ai", "2026-11-29T00:00:00"),
-                ("claude.ai", "2026-11-30T00:00:00"),
-                ("chatgpt.com", "2026-11-30T00:00:00"),
+                ("Claude Web", "2026-11-29T00:00:00"),
+                ("Claude Web", "2026-11-30T00:00:00"),
+                ("ChatGPT", "2026-11-30T00:00:00"),
             ],
         )
         return c
@@ -181,15 +181,28 @@ class TestDatabaseBackedParts:
 
 
 class TestWebAgentIds:
-    def test_service_display_name_becomes_a_slug_without_spaces(self, machine):
+    """Ruling 2026-12-01: a web agent id is its host, from the registry's host map, never the display name."""
+
+    def _conn(self, services):
         c = sqlite3.connect(":memory:")
         c.execute("CREATE TABLE browser_sessions (id INTEGER PRIMARY KEY, service TEXT NOT NULL, visit_time TEXT)")
-        c.execute(
-            "INSERT INTO browser_sessions (service, visit_time) VALUES ('Claude Web', 'x'), ('AI/Studio <b>', 'x')"
-        )
-        agents = _by_id(registry.discover_agents(machine, c))
-        assert set(agents) == {"web:claude-web", "web:ai-studio-b"}
-        assert agents["web:claude-web"].name == "Claude Web"
+        c.executemany("INSERT INTO browser_sessions (service, visit_time) VALUES (?, 'x')", [(s,) for s in services])
+        return c
+
+    def test_id_is_the_canonical_host(self, machine):
+        agents = _by_id(registry.discover_agents(machine, self._conn(["Claude Web", "ChatGPT", "Gemini"])))
+        assert set(agents) == {"web:claude.ai", "web:chatgpt.com", "web:gemini.google.com"}
+        assert agents["web:claude.ai"].name == "Claude Web"
+
+    def test_old_display_name_id_is_an_alias(self, machine):
+        agents = registry.discover_agents(machine, self._conn(["Claude Web"]))
+        assert registry.resolve_agent_id("web:claude-web", agents) == "web:claude.ai"
+
+    def test_service_not_in_the_host_map_is_grouped_as_unmapped_not_named(self, machine):
+        agents = _by_id(registry.discover_agents(machine, self._conn(["<img src=x>", "Mystery AI", "Claude Web"])))
+        assert set(agents) == {"web:claude.ai", "web:unmapped"}
+        assert agents["web:unmapped"].known is False
+        assert "2" in agents["web:unmapped"].installed.reason
 
 
 class TestReviewerFindingsRegistry:
@@ -237,17 +250,6 @@ class TestReviewerFindingsRegistry:
         after = registry.discover_agents(machine)
         assert before == [a.id for a in after] == ["claude-desktop"]
         assert after[0].version == "9.9.9"
-
-    def test_web_ids_are_unique_and_never_empty(self, machine):
-        c = sqlite3.connect(":memory:")
-        c.execute("CREATE TABLE browser_sessions (id INTEGER PRIMARY KEY, service TEXT NOT NULL, visit_time TEXT)")
-        c.executemany(
-            "INSERT INTO browser_sessions (service, visit_time) VALUES (?, 'x')",
-            [("Claude.ai",), ("claude.ai",), ("<>",), ("!!",)],
-        )
-        ids = [a.id for a in registry.discover_agents(machine, c)]
-        assert ids == sorted(set(ids)) and "web:" not in ids
-        assert "web:claude.ai" in ids and "web:unnamed" in ids
 
     def test_unreadable_scan_root_is_reported_not_silently_empty(self, machine):
         import shutil

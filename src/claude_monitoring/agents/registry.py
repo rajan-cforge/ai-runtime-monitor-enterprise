@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from claude_monitoring.agents.model import JOIN_EXACT, JOIN_HEURISTIC, Agent, Component, Tri, TriValue, tilde
+from claude_monitoring.constants import BROWSER_AI_PATTERNS
 
 logger = logging.getLogger(__name__)
 
@@ -345,25 +346,46 @@ def _add_asset_components(conn: sqlite3.Connection, drafts: dict[str, _Draft], c
 
 
 def _web_agents(conn: sqlite3.Connection) -> list[Agent]:
-    """One agent per AI site seen in a browser. Nothing is installed, so inventory is unknown."""
+    """One agent per AI site seen in a browser. Nothing is installed, so inventory is unknown.
+
+    The id is the site's host, taken from the host map (``BROWSER_AI_PATTERNS``),
+    never from the display name stored in ``browser_sessions.service``. A
+    service that is not in the map is not given an id of its own: such
+    services are counted under one ``web:unmapped`` entry.
+    """
+    canonical: dict[str, str] = {}
+    for host, service in BROWSER_AI_PATTERNS.items():
+        canonical.setdefault(service, host)
     rows = conn.execute("SELECT DISTINCT service FROM browser_sessions ORDER BY service").fetchall()
     reason = "no installed artefact: seen as browser activity only"
-    by_id: dict[str, Agent] = {}
+    agents: dict[str, Agent] = {}
+    unmapped = 0
     for row in rows:
         name = str(row[0])
-        slug = re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-.") or "unnamed"
-        by_id.setdefault(
-            f"web:{slug}",
-            Agent(
-                id=f"web:{slug}",
-                name=name,
-                kind="web",
-                known=True,
-                installed=TriValue(Tri.UNKNOWN, reason),
-                no_process_reason="runs inside the browser process",
-            ),
+        host = canonical.get(name)
+        if host is None:
+            unmapped += 1
+            continue
+        slug = re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-.")
+        agents[f"web:{host}"] = Agent(
+            id=f"web:{host}",
+            name=name,
+            kind="web",
+            known=True,
+            installed=TriValue(Tri.UNKNOWN, reason),
+            aliases=(f"web:{slug}",) if slug and slug != host else (),
+            no_process_reason="runs inside the browser process",
         )
-    return list(by_id.values())
+    if unmapped:
+        agents["web:unmapped"] = Agent(
+            id="web:unmapped",
+            name="Browser AI services not in the host map",
+            kind="web",
+            known=False,
+            installed=TriValue(Tri.UNKNOWN, f"{unmapped} browser services have no registered host"),
+            no_process_reason="runs inside the browser process",
+        )
+    return list(agents.values())
 
 
 def discovery_gaps(ctx: DiscoveryContext) -> list[str]:
