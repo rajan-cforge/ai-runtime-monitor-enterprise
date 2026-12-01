@@ -181,11 +181,11 @@ class TestSourcesPerAgent:
     def test_claude_desktop_and_cursor_read_their_own_files(self, ctx):
         write_json(
             ctx.home / "Library/Application Support/Claude/claude_desktop_config.json",
-            {"mcpServers": {"talosai": {"command": "t"}}},
+            {"mcpServers": {"notes-server": {"command": "t"}}},
         )
         write_json(ctx.home / ".cursor/mcp.json", {"mcpServers": {"cbm": {"command": "c"}}})
         write_json(ctx.home / ".claude.json", {"mcpServers": {"cc": {"command": "c"}}})
-        assert [d.name for d in mcp.scan_definitions(agent("claude-desktop", "app"), ctx).definitions] == ["talosai"]
+        assert [d.name for d in mcp.scan_definitions(agent("claude-desktop", "app"), ctx).definitions] == ["notes-server"]
         assert [d.name for d in mcp.scan_definitions(agent("cursor", "app"), ctx).definitions] == ["cbm"]
         assert mcp.scan_definitions(agent("sculptor", "app"), ctx).applies is False
 
