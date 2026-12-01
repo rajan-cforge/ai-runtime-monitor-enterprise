@@ -425,7 +425,9 @@ def compute_run_states(
         elif agent.id in doubts:
             states[agent.id] = RunState(UNKNOWN, reason=doubts[agent.id])
         elif unreadable:
-            states[agent.id] = RunState(UNKNOWN, reason=f"{unreadable} of this user's processes could not be read")
+            noun = "process" if unreadable == 1 else "processes"
+            reason = f"{unreadable} {noun} could not be read (Docker Desktop is a common cause)"
+            states[agent.id] = RunState(UNKNOWN, reason=reason)
         elif opaque > 0 and agent.interpreter_hosted:
             noun = "process" if opaque == 1 else "processes"
             reason = f"{opaque} node {noun} could not be classified"

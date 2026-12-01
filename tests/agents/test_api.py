@@ -381,7 +381,7 @@ def wired(populated, tmp_path):
     (home / ".claude").mkdir(exist_ok=True)
     (home / ".claude" / "settings.json").write_text(json.dumps({
         "permissions": {"defaultMode": "acceptEdits", "deny": ["Read(~/.aws/**)"],
-                        "allow": [f"Bash(gh api -H 'Authorization: Bearer {WIRED_SECRETS['rule']}')"]},
+                        "allow": [f"Bash(gh api -H 'Authorization: Bearer {WIRED_SECRETS['rule']}')", "Bash(*)"]},
         "enabledPlugins": {"superpowers@official": True},
         "env": {"GITHUB_TOKEN": WIRED_SECRETS["env_value"]},
         "theme": "dark",
@@ -409,62 +409,105 @@ def wired(populated, tmp_path):
 
 
 class TestP2ThroughTheApi:
-    def _perm(self, detail, key, scope=None):
-        return [p for p in detail["permissions"] if p["key"] == key and (scope is None or p["scope"] == scope)]
+    """Day 3 shape: counts and summaries in the list, scopes grouped in the detail, rules on request."""
 
-    def test_claude_code_permissions_by_scope(self, wired):
-        d = api.build_detail("claude-code", wired)
-        assert self._perm(d, "permission_mode", "user")[0]["label"] == "acceptEdits"
-        assert self._perm(d, "deny_rule", "user")[0]["label"] == "Read(~/.aws/**)"
-        project_modes = [
-            p for p in self._perm(d, "permission_mode", "project:~/Projects/x") if p["state"] == "known-yes"
-        ]
-        assert [p["label"] for p in project_modes] == ["plan"]
-        assert self._perm(d, "settings_file", "project:~/gone")[0]["reason"] == "project path missing"
-        assert self._perm(d, "bypass_flag", "process:10")[0]["state"] == "known-yes"
-        assert self._perm(d, "bypass_flag", "process:11")[0]["state"] == "known-no"
-        assert self._perm(d, "permission_mode_now", "process:11")[0]["reason"] == "mode can change in-session"
-        assert self._perm(d, "managed_configuration_profile", "managed")[0]["state"] == "unknown"
-        assert [p["label"] for p in d["plugins"]] == ["superpowers@official"]
-        assert not self._perm(d, "unrecognised_setting")
-
-    def test_coverage_is_partial_with_the_reason_beside_it(self, wired):
-        cov = api.build_detail("claude-code", wired)["coverage"]["permissions"]
-        assert cov["level"] == "partial" and cov["unknown"] > 0 and cov["cells"] > cov["unknown"]
-        assert "TCC.db unreadable without Full Disk Access" in cov["reason"]
-
-    def test_credentials_are_shared_nodes_with_edges(self, wired):
+    def test_list_carries_counts_and_summary_cells_only(self, wired):
         payload = api.build_list(wired)
-        node = next(c for c in payload["credentials"] if c["label"] == "prod-admin")
+        blob = json.dumps(payload)
+        assert len(blob) < 20_000
+        assert '"edges"' not in blob and '"findings"' not in blob and "allow_rule" not in blob
+        row = next(a for a in payload["agents"] if a["id"] == "claude-code")
+        assert row["summary"]["permission_mode"] == {"state": "known-yes", "label": "acceptEdits", "reason": None}
+        assert row["summary"]["bypass_flag"]["state"] == "known-yes"
+        assert row["summary"]["bypass_flag"]["label"] == "1 of 2 processes"
+        assert row["counts"]["credentials_in_reach"] == len(wired.credentials)
+        assert row["counts"]["projects"] == 2 and row["counts"]["notable"] >= 1
+        assert row["coverage"]["permissions"]["cells"] < 30
+
+    def test_bypass_flag_cell_when_no_process_has_one(self, wired):
+        import dataclasses
+
+        from claude_monitoring.agents.findings import Finding
+        from claude_monitoring.agents.model import Tri
+
+        kept = [f for f in wired.findings["claude-code"] if not (f.key == "bypass_flag" and f.state is Tri.YES)]
+        kept.append(Finding("claude_code_settings", "permission", "bypass_flag", "process:10", Tri.NO, None,
+                            "no bypass flag", "argv", "live process arguments"))  # fmt: skip
+        c = dataclasses.replace(wired, findings={**wired.findings, "claude-code": kept})
+        cell = next(a for a in api.build_list(c)["agents"] if a["id"] == "claude-code")["summary"]["bypass_flag"]
+        assert cell["state"] == "known-no" and cell["beside"] == "unknown: mode can change in-session"
+
+    def test_list_credentials_are_nodes_with_counts_not_edges(self, wired):
+        node = next(c for c in api.build_list(wired)["credentials"] if c["label"] == "prod-admin")
         assert node["id"] == "cred:aws_profile:prod-admin@~/.aws/config"
         assert node["identity"]["role_arn"] == "arn:aws:iam::123456789012:role/Admin"
-        edges = {e["agent_id"]: e for e in node["edges"]}
-        assert edges["claude-code"]["reach"]["state"] == "known-yes"
-        assert edges["claude-code"]["reach"]["basis"].startswith("CLI runs as user")
-        assert edges["sculptor"]["reach"] == {"state": "known-yes", "basis": "unsandboxed, same user", "reason": None}
-        assert edges["chatgpt-desktop"]["reach"]["state"] == "unknown"
-        assert edges["cluely"]["reach"]["reason"] == "sandbox status of this app was not determined"
-        assert all(e["touched"]["state"] == "unknown" and e["touched"]["reason"] for e in node["edges"])
-        assert "credentials" not in payload["status"] and "permissions" not in payload["status"]
+        assert node["agents_in_reach"] >= 2 and node["agents_reach_unknown"] >= 1
+        assert node["touched"]["state"] == "unknown" and node["touched"]["reason"]
 
-    def test_detail_references_nodes_by_id_and_lists_who_else_reaches_them(self, wired):
+    def test_detail_groups_permissions_by_scope(self, wired):
+        d = api.build_detail("claude-code", wired)
+        perms = d["permissions"]
+        assert perms["user"]["mode"]["label"] == "acceptEdits"
+        assert perms["user"]["counts"] == {"allow": 2, "ask": 0, "deny": 1, "additional_directories": 0}
+        assert [n["kind"] for n in perms["user"]["notable"]] == ["bash_unrestricted"]
+        assert perms["managed"]["sources"]["state"] == "unknown"
+        assert [p["pid"] for p in perms["processes"]] == [10, 11]
+        assert perms["processes"][0]["bypass"]["state"] == "known-yes"
+        assert perms["processes"][1]["mode_now"]["reason"] == "mode can change in-session"
+        paths = {p["path"]: p for p in perms["projects"]}
+        assert set(paths) == {"~/Projects/x", "~/gone"}
+        assert paths["~/Projects/x"]["mode"]["label"] == "plan"
+        assert paths["~/gone"]["mode"]["reason"] == "project path missing"
+        assert perms["projects_total"] == 2 and perms["projects_not_shown"] == 0
+        assert {g["key"] for g in perms["grants"]} >= {"tcc.full_disk_access"}
+        assert "allow_rule" not in json.dumps(d)
+        assert [p["label"] for p in d["plugins"]] == ["superpowers@official"]
+
+    def test_projects_are_sorted_by_last_session(self, wired):
+        import dataclasses
+
+        c = dataclasses.replace(
+            wired,
+            project_last={"claude-code": {"~/gone": "2026-11-30T00:00:00", "~/Projects/x": "2026-11-01T00:00:00"}},
+        )
+        projects = api.build_detail("claude-code", c)["permissions"]["projects"]
+        assert [p["path"] for p in projects] == ["~/gone", "~/Projects/x"]
+        assert projects[0]["last_session"] == "2026-11-30T00:00:00"
+
+    def test_full_rules_for_one_scope_on_request(self, wired):
+        d = api.build_scope("claude-code", "user", wired)
+        assert d["scope"] == "user" and d["id"] == "claude-code" and d["schema_version"] == 1
+        labels = {f["label"] for f in d["findings"] if f["key"] == "deny_rule"}
+        assert labels == {"Read(~/.aws/**)"}
+        assert all(f["scope"] == "user" for f in d["findings"])
+        project = api.build_scope("claude-code", "project:~/Projects/x", wired)
+        assert {f["scope"] for f in project["findings"]} == {"project:~/Projects/x"}
+
+    def test_unknown_scope_or_agent_is_none(self, wired):
+        assert api.build_scope("claude-code", "project:~/nope", wired) is None
+        assert api.build_scope("claude-code", "../../etc", wired) is None
+        assert api.build_scope("no-such-agent", "user", wired) is None
+
+    def test_coverage_counts_facts_and_puts_grants_first(self, wired):
+        cov = api.build_detail("claude-code", wired)["coverage"]["permissions"]
+        assert cov["level"] == "partial" and cov["cells"] < 30
+        assert cov["reasons"][0] == "TCC.db unreadable without Full Disk Access"
+
+    def test_detail_credentials_are_edges_by_id_with_who_else(self, wired):
         d = api.build_detail("claude-code", wired)
         cid = "cred:aws_profile:prod-admin@~/.aws/config"
-        assert cid in {e["credential_id"] for e in d["credentials"]}
+        edge = next(e for e in d["credentials"] if e["credential_id"] == cid)
+        assert edge["reach"]["state"] == "known-yes" and edge["reach"]["basis"].startswith("CLI runs as user")
+        assert edge["touched"]["state"] == "unknown"
         shared = d["entities"]["credentials"][cid]["shared_with"]
         assert "sculptor" in shared and "claude-code" not in shared and "chatgpt-desktop" not in shared
-        assert set(d["entities"]["credentials"]) == {e["credential_id"] for e in d["credentials"]}
+        other = api.build_detail("cluely", wired)
+        assert other["credentials"][0]["reach"]["reason"] == "sandbox status of this app was not determined"
 
     def test_every_other_agent_shows_credentials_and_unknown_grants(self, wired):
         d = api.build_detail("sculptor", wired)
         assert d["credentials"] and d["coverage"]["permissions"]["level"] == "partial"
-        assert {p["key"] for p in d["permissions"]} >= {"tcc.full_disk_access", "tcc.screen_recording"}
-        assert all(p["state"] == "unknown" and p["reason"] for p in d["permissions"])
-
-    def test_list_counts(self, wired):
-        rows = {a["id"]: a for a in api.build_list(wired)["agents"]}
-        assert rows["claude-code"]["counts"]["credentials_in_reach"] == len(wired.credentials)
-        assert rows["chatgpt-desktop"]["counts"]["credentials_in_reach"] == 0
+        assert all(g["state"] == "unknown" and g["reason"] for g in d["permissions"]["grants"])
 
     def test_no_planted_value_in_either_response_or_logs(self, wired, caplog):
         """INV-A through the API: search both responses, for every agent, as bytes."""
@@ -472,6 +515,8 @@ class TestP2ThroughTheApi:
         blob = json.dumps(api.build_list(wired)).encode()
         for agent in wired.agents:
             blob += json.dumps(api.build_detail(agent.id, wired)).encode()
+            for scope in sorted({f.scope for f in wired.findings[agent.id]}):
+                blob += json.dumps(api.build_scope(agent.id, scope, wired)).encode()
         blob += caplog.text.encode()
         for name, value in WIRED_SECRETS.items():
             assert value.encode() not in blob, name
@@ -488,8 +533,9 @@ class TestP2ThroughTheApi:
         monkeypatch.setattr(claude_code_settings.READER, "read", boom)
         again = api.assemble(wired.agents, wired.states, wired.ctx, ReadContext(home=wired.ctx.home))
         d = api.build_detail("claude-code", again)
-        errors = [p for p in d["permissions"] if p["reader"] == "claude_code_settings"]
-        assert [(p["state"], p["reason"]) for p in errors] == [("unknown", "reader_error: RuntimeError")]
+        errors = [u for u in d["permissions"]["unrecognised"] if u["key"] == "reader"]
+        assert [(u["state"], u["reason"]) for u in errors] == [("unknown", "reader_error: RuntimeError")]
+        assert "reader_error: RuntimeError" in d["coverage"]["permissions"]["reasons"]
         assert "PLANTED-exception-text" not in json.dumps(d)
         assert findings_mod.load_readers()
 
@@ -499,5 +545,33 @@ class TestP2ThroughTheApi:
         ctx = ReadContext(home=wired.ctx.home, disabled=frozenset({"credentials_in_reach"}))
         d = api.build_detail("sculptor", api.assemble(wired.agents, wired.states, wired.ctx, ctx))
         assert d["credentials"] == []
-        disabled = [p for p in d["permissions"] if p["reader"] == "credentials_in_reach"]
-        assert [(p["state"], p["reason"]) for p in disabled] == [("unknown", "reader_disabled")]
+        disabled = [u for u in d["permissions"]["unrecognised"] if u["key"] == "reader"]
+        assert [(u["state"], u["reason"]) for u in disabled] == [("unknown", "reader_disabled")]
+        assert d["coverage"]["permissions"]["level"] != "full"
+
+
+class TestScopeRouteAndWording:
+    def test_scope_query_through_dispatch(self, wired, monkeypatch):
+        monkeypatch.setattr(api, "collect", lambda: wired)
+        h = FakeHandler()
+        api.dispatch(h, "/api/agents/claude-code", {"scope": ["user"]})
+        assert h.status == 200 and h.json["scope"] == "user" and h.json["findings"]
+        h = FakeHandler()
+        api.dispatch(h, "/api/agents/claude-code", {"scope": ["project:~/nope"]})
+        assert h.status == 404
+        h = FakeHandler(authed=False)
+        api.dispatch(h, "/api/agents/claude-code", {"scope": ["user"]})
+        assert h.status == 401
+
+    def test_unreadable_process_wording_names_a_common_cause(self, populated):
+        agents = registry.discover_agents(populated)
+        procs = [
+            ProcessInfo(1, 0, "launchd", "/sbin/launchd", ("/sbin/launchd",), same_user=False),
+            ProcessInfo(5, 1, "cagent", "", ("cagent",)),
+        ]
+        states = runstate.compute_run_states(agents, procs, populated, self_pid=999_999, launchd_pids={}, vigil_pids=[])
+        row = next(
+            a for a in api.build_list(api.Collected(agents, states, populated))["agents"] if a["id"] == "sculptor"
+        )
+        assert row["run_state"]["state"] == "unknown"
+        assert row["run_state"]["reason"] == "1 process could not be read (Docker Desktop is a common cause)"

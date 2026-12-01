@@ -18,9 +18,9 @@ from importlib import resources
 from typing import Any
 from urllib.parse import unquote
 
-from claude_monitoring.agents import entitlements, registry, runstate
+from claude_monitoring.agents import entitlements, registry, runstate, summary
 from claude_monitoring.agents.findings import Finding, ReadContext, run_readers
-from claude_monitoring.agents.model import Agent, Tri
+from claude_monitoring.agents.model import Agent, Tri, tilde
 from claude_monitoring.agents.readers.credentials_in_reach import Credential, scan_credentials
 from claude_monitoring.agents.registry import DiscoveryContext
 from claude_monitoring.agents.runstate import RunState
@@ -64,12 +64,14 @@ class Collected:
     findings: dict[str, list[Finding]] = field(default_factory=dict)
     credentials: list[Credential] = field(default_factory=list)
     readers_ran: bool = False
+    project_last: dict[str, dict[str, str]] = field(default_factory=dict)
+    """agent id -> shown project path -> time of its last session."""
 
 
-def _session_projects(conn: Any, agent_types: tuple[str, ...]) -> tuple[str, ...]:
-    """Working directories recorded for an agent's sessions, most recent first."""
+def _session_projects(conn: Any, agent_types: tuple[str, ...]) -> dict[str, str]:
+    """Working directories recorded for an agent's sessions -> time of the last session there."""
     if conn is None:
-        return ()
+        return {}
     seen: dict[str, str] = {}
     try:
         for agent_type in agent_types:
@@ -82,8 +84,9 @@ def _session_projects(conn: Any, agent_types: tuple[str, ...]) -> tuple[str, ...
                 seen[str(cwd)] = max(seen.get(str(cwd), ""), str(last or ""))
     except Exception as exc:  # the sessions table is optional for this view
         logger.warning("agent view: session projects unavailable: %s", type(exc).__name__)
-        return ()
-    return tuple(sorted(seen, key=lambda k: seen[k], reverse=True)[:_MAX_PROJECTS])
+        return {}
+    newest = sorted(seen, key=lambda k: seen[k], reverse=True)[:_MAX_PROJECTS]
+    return {path: seen[path] for path in newest}
 
 
 def assemble(
@@ -93,6 +96,7 @@ def assemble(
     read_ctx: ReadContext,
     projects: dict[str, tuple[str, ...]] | None = None,
     process_args: dict[str, dict[int, tuple[str, ...]]] | None = None,
+    project_last: dict[str, dict[str, str]] | None = None,
 ) -> Collected:
     """Run the readers for every agent and gather the shared credential nodes."""
     found: dict[str, list[Finding]] = {}
@@ -108,7 +112,7 @@ def assemble(
     except Exception as exc:  # the edges still say what each reader found
         logger.warning("credential scan failed: %s", type(exc).__name__)
         credentials = []
-    return Collected(agents, states, ctx, found, credentials, readers_ran=True)
+    return Collected(agents, states, ctx, found, credentials, readers_ran=True, project_last=project_last or {})
 
 
 def collect() -> Collected:
@@ -124,7 +128,7 @@ def collect() -> Collected:
         logger.warning("agent view: database unavailable: %s", type(exc).__name__)
     try:
         agents = registry.discover_agents(ctx, conn)
-        projects = {a.id: _session_projects(conn, a.session_agent_types) for a in agents}
+        last_seen = {a.id: _session_projects(conn, a.session_agent_types) for a in agents}
     finally:
         if conn is not None:
             conn.close()
@@ -139,7 +143,12 @@ def collect() -> Collected:
         }
     sandboxed = {a.id: entitlements.agent_sandbox_status(a, ctx.home) for a in agents if a.kind == "app"}
     read_ctx = ReadContext(home=ctx.home, sandboxed=sandboxed)
-    return assemble(agents, states, ctx, read_ctx, projects, process_args)
+    projects = {agent_id: tuple(paths) for agent_id, paths in last_seen.items()}
+    shown_last = {
+        agent_id: {tilde(path, ctx.home) or path: when for path, when in paths.items()}
+        for agent_id, paths in last_seen.items()
+    }
+    return assemble(agents, states, ctx, read_ctx, projects, process_args, shown_last)
 
 
 def _now() -> str:
@@ -193,9 +202,10 @@ def _coverage(agent: Agent, state: RunState, c: Collected) -> dict[str, dict[str
     inv_reasons = [agent.installed.reason or "", "" if agent.version else "version unknown", state.reason or ""]
     out = {"inventory": _level(inv_states, inv_reasons, "nothing was read")}
     found = c.findings.get(agent.id, [])
-    perms = [f for f in found if f.category in ("permission", "credential")]
-    empty = _READERS_DID_NOT_RUN if not c.readers_ran else "no reader applies to this agent"
-    out["permissions"] = _level([f.state for f in perms], [f.reason or "" for f in perms], empty)
+    if c.readers_ran:
+        out["permissions"] = summary.permission_coverage(found)
+    else:
+        out["permissions"] = _level([], [], _READERS_DID_NOT_RUN)
     integ = [f for f in found if f.category == "integration"]
     out["integrations"] = _level(
         [f.state for f in integ] + [Tri.UNKNOWN],
@@ -214,10 +224,57 @@ def _edge(f: Finding) -> dict[str, Any]:
     }
 
 
+def _bypass_cell(found: list[Finding]) -> dict[str, Any]:
+    """The list row's "bypass flag" cell across the agent's live processes."""
+    flags = [f for f in found if f.key == "bypass_flag" and f.scope.startswith("process:")]
+    if not flags:
+        unknown = next((f for f in found if f.key == "bypass_flag" and f.state is Tri.UNKNOWN), None)
+        reason = unknown.reason if unknown else "no live process of this agent to read a flag from"
+        return {"state": Tri.UNKNOWN.value, "label": None, "reason": reason, "beside": None}
+    on = sum(1 for f in flags if f.state is Tri.YES)
+    noun = "process" if len(flags) == 1 else "processes"
+    if on:
+        return {"state": Tri.YES.value, "label": f"{on} of {len(flags)} {noun}", "reason": None, "beside": None}
+    # No flag on any process. The mode can still be switched inside a running session.
+    return {
+        "state": Tri.NO.value,
+        "label": f"none of {len(flags)} {noun}",
+        "reason": None,
+        "beside": "unknown: mode can change in-session",
+    }
+
+
+def _summary_cells(agent: Agent, c: Collected) -> dict[str, Any] | None:
+    """The handful of permission facts shown on the list row. ``None`` when no settings reader applies."""
+    found = c.findings.get(agent.id, [])
+    if not any(f.reader == "claude_code_settings" for f in found):
+        return None
+    user = [f for f in found if f.scope == "user"]
+    grouped = summary.group_permissions(found, c.project_last.get(agent.id, {}))
+    return {
+        "permission_mode": (grouped["user"] or {}).get("mode"),
+        "bypass_flag": _bypass_cell(found),
+        "sandbox": (grouped["user"] or {}).get("sandbox"),
+        "skip_dangerous_mode_prompt": (grouped["user"] or {}).get("skip_dangerous_mode_prompt"),
+        "user_rules": (grouped["user"] or {}).get("counts") if user else None,
+    }
+
+
+def _notable_count(found: list[Finding]) -> int:
+    grouped: dict[str, list[Finding]] = {}
+    for f in found:
+        if f.category == "permission":
+            grouped.setdefault(f.scope, []).append(f)
+    return sum(
+        len(summary.notable(scoped, scope.split(":", 1)[1] if scope.startswith("project:") else None))
+        for scope, scoped in grouped.items()
+    )
+
+
 def _summary(agent: Agent, state: RunState, c: Collected) -> dict[str, Any]:
     run = state.to_dict(c.ctx.home)
     found = c.findings.get(agent.id, [])
-    in_reach = sum(1 for f in found if _is_credential_edge(f) and f.state is Tri.YES)
+    edges = [f for f in found if _is_credential_edge(f)]
     return {
         "id": agent.id,
         "aliases": list(agent.aliases),
@@ -228,23 +285,54 @@ def _summary(agent: Agent, state: RunState, c: Collected) -> dict[str, Any]:
         "version": _version(agent),
         "run_state": {k: run[k] for k in ("state", "reason", "join", "process_count")},
         "coverage": _coverage(agent, state, c),
+        "summary": _summary_cells(agent, c),
         "counts": {
             "components": len(agent.components),
-            "credentials_in_reach": in_reach if c.readers_ran else None,
-            "permission_findings": sum(1 for f in found if f.category == "permission"),
+            "credentials_in_reach": sum(1 for f in edges if f.state is Tri.YES) if c.readers_ran else None,
+            "credentials_reach_unknown": sum(1 for f in edges if f.state is Tri.UNKNOWN) if c.readers_ran else None,
+            "projects": len({f.scope for f in found if f.scope.startswith("project:")}),
+            "notable": _notable_count(found),
+            "plugins": sum(1 for f in found if f.key == "plugin" and f.state is Tri.YES),
         },
     }
 
 
+def _brief(row: dict[str, Any]) -> dict[str, Any]:
+    """A list row: each coverage cell keeps its first reason and a count of the others.
+
+    The full ordered list of reasons is in the agent's detail response.
+    """
+    cells = {}
+    for column, cell in row["coverage"].items():
+        reasons = cell.get("reasons")
+        reason = cell.get("reason")
+        if reasons:
+            reason = reasons[0] + (f" (and {len(reasons) - 1} more)" if len(reasons) > 1 else "")
+        cells[column] = {
+            "level": cell["level"],
+            "reason": reason,
+            "cells": cell.get("cells"),
+            "unknown": cell.get("unknown"),
+        }
+    return {**row, "coverage": cells}
+
+
 def _credential_nodes(c: Collected) -> list[dict[str, Any]]:
-    """Shared credential nodes, each with one edge per agent that has a finding for it."""
-    edges: dict[str, list[dict[str, Any]]] = {}
+    """Shared credential nodes with counts. Edges are in each agent's detail response."""
+    reach: dict[str, list[Tri]] = {}
     for agent in c.agents:
         for f in c.findings.get(agent.id, []):
             if _is_credential_edge(f):
-                edge = _edge(f)
-                edges.setdefault(edge.pop("credential_id"), []).append({"agent_id": agent.id, **edge})
-    return [{**cred.to_dict(), "edges": edges.get(cred.id, [])} for cred in c.credentials]
+                reach.setdefault(f"cred:{f.key}:{f.label}@{f.location}", []).append(f.state)
+    return [
+        {
+            **cred.to_dict(),
+            "agents_in_reach": sum(1 for s in reach.get(cred.id, []) if s is Tri.YES),
+            "agents_reach_unknown": sum(1 for s in reach.get(cred.id, []) if s is Tri.UNKNOWN),
+            "touched": _unknown(_TOUCHED_NOT_BUILT),
+        }
+        for cred in c.credentials
+    ]
 
 
 def build_list(c: Collected) -> dict[str, Any]:
@@ -253,7 +341,7 @@ def build_list(c: Collected) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "generated_at": _now(),
         "window": WINDOW,
-        "agents": [_summary(a, c.states[a.id], c) for a in c.agents],
+        "agents": [_brief(_summary(a, c.states[a.id], c)) for a in c.agents],
         "credentials": _credential_nodes(c),
         "mcp_servers": [],
         "unattributed": _unknown(_NOT_BUILT["actions"]),
@@ -288,7 +376,7 @@ def build_detail(agent_id: str, c: Collected) -> dict[str, Any] | None:
             "window": WINDOW,
             "run_state": c.states[agent.id].to_dict(c.ctx.home),
             "components": [comp.to_dict() for comp in agent.components],
-            "permissions": [f.to_dict() for f in found if f.category == "permission"],
+            "permissions": summary.group_permissions(found, c.project_last.get(agent.id, {})),
             "credentials": edges,
             "credential_sources_unread": [f.to_dict() for f in found if f.key == "credential_source"],
             "mcp_servers": [],
@@ -300,6 +388,27 @@ def build_detail(agent_id: str, c: Collected) -> dict[str, Any] | None:
         }
     )
     return detail
+
+
+def build_scope(agent_id: str, scope: str, c: Collected) -> dict[str, Any] | None:
+    """Every finding of one scope of one agent: ``GET /api/agents/<id>?scope=<scope>``.
+
+    ``None`` when the agent or the scope is unknown. The scope is only ever
+    compared against the scopes the readers produced.
+    """
+    canonical = registry.resolve_agent_id(agent_id, c.agents)
+    if canonical is None:
+        return None
+    found = [f for f in c.findings.get(canonical, []) if f.scope == scope]
+    if not found:
+        return None
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": _now(),
+        "id": canonical,
+        "scope": scope,
+        "findings": [f.to_dict() for f in found],
+    }
 
 
 def _send(handler: Any, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
@@ -339,7 +448,9 @@ def dispatch(handler: Any, path: str, params: dict[str, list[str]]) -> None:
         if path == "/api/agents":
             _send_json(handler, 200, build_list(collected))
             return
-        detail = build_detail(unquote(path[len("/api/agents/") :]), collected)
+        agent_id = unquote(path[len("/api/agents/") :])
+        scope = (params.get("scope") or [None])[0]
+        detail = build_scope(agent_id, scope, collected) if scope else build_detail(agent_id, collected)
         if detail is None:
             _send_json(handler, 404, {"error": "unknown agent"})
         else:
