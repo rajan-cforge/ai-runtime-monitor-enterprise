@@ -247,9 +247,10 @@ class TestPageCannotExecuteData:
 
     def test_html_has_no_inline_script_style_or_handlers(self):
         html = self._asset("agents.html")
-        assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html)
-        assert "<style" not in html and " style=" not in html
-        assert not re.search(r"\son[a-z]+\s*=", html)
+        assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, re.IGNORECASE)
+        lowered = html.lower()
+        assert "<style" not in lowered and " style=" not in lowered
+        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
 
     def test_page_shows_token_field_and_three_views(self):
         html = self._asset("agents.html")
