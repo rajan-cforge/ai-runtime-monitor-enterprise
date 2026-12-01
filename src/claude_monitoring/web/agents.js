@@ -179,11 +179,15 @@
       add(body, add(el("tr"),
         name,
         cellOf(runState(agent.run_state)),
-        cellOf(s ? tri(s.permission_mode) : el("span", "—", "state-known-no")),
-        cellOf(s ? tri(s.bypass_flag) : el("span", "—", "state-known-no")),
+        cellOf(tri(s.permission_mode)),
+        cellOf(tri(s.bypass_flag)),
         cellOf(credentialsCell(agent)),
-        el("td", mcp === null || mcp === undefined ? "unknown" : mcp, "num"),
-        el("td", agent.counts.notable || "0", agent.counts.notable ? "num notable" : "num"),
+        cellOf(mcp === null || mcp === undefined
+          ? tri({ state: "unknown", reason: "configuration location not known, or not read" })
+          : el("span", mcp)),
+        cellOf(agent.counts.notable === null || agent.counts.notable === undefined
+          ? tri({ state: "unknown", reason: "rules not read" })
+          : el("span", agent.counts.notable, agent.counts.notable ? "notable" : null)),
         cov));
     });
     var un = data.unattributed;
@@ -243,7 +247,12 @@
     var head = el("summary");
     add(head, el("span", title, s.path ? "path" : null));
     add(head, el("span", " · mode: "), tri(s.mode));
-    add(head, el("span", " · allow " + s.counts.allow + " · ask " + s.counts.ask + " · deny " + s.counts.deny));
+    if (s.counts) {
+      add(head, el("span", " · allow " + s.counts.allow + " · ask " + s.counts.ask + " · deny " + s.counts.deny));
+    } else {
+      add(head, el("span", " · rules: unknown", "state-unknown"));
+    }
+    if (s.rules_unknown_reason) { add(head, el("span", s.rules_unknown_reason, "reason")); }
     if (s.notable.length) { add(head, el("span", " · " + s.notable.length + " notable", "notable")); }
     add(d, head);
     add(d, facts([
@@ -252,7 +261,8 @@
       ["Bypass mode disabled", s.bypass_mode_disabled ? tri(s.bypass_mode_disabled) : null],
       ["Dangerous-mode prompt", s.skip_dangerous_mode_prompt ? tri(s.skip_dangerous_mode_prompt) : null],
       ["Managed sources", s.sources ? tri(s.sources) : null],
-      ["Additional directories", el("span", s.counts.additional_directories)]
+      ["Additional directories", s.counts ? el("span", s.counts.additional_directories)
+        : tri({ state: "unknown", reason: s.rules_unknown_reason })]
     ]));
     s.notable.forEach(function (n) {
       add(d, add(el("p", null, "notable"), el("span", n.label, "cmd"), el("span", n.why + " (heuristic)", "reason")));

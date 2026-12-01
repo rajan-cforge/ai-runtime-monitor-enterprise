@@ -290,3 +290,58 @@ class TestGeneratedSecrets:
 
     def test_the_generator_is_deterministic(self):
         assert self._secrets() == self._secrets() and len(set(self._secrets())) == 200
+
+
+class TestReviewFindingsKnownShapes:
+    """Independent review of T2+T3 (BLOCK, 2026-12-02): three known token shapes that leaked."""
+
+    PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7/PLANTEDpemLINE1+abc/def0123456789"
+    PEM = f"-----BEGIN RSA PRIVATE KEY-----\n{PEM_BODY}\n{PEM_BODY[::-1]}\n-----END RSA PRIVATE KEY-----"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "cat > k.pem <<EOF\n{pem}\nEOF",
+            "echo '{pem}' | ssh-add -",
+            "printf '%s' \"{pem_one_line}\" > key",
+            "cat > k.pem <<EOF\n-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n",  # no END marker
+            "-----BEGIN PRIVATE KEY-----{body}-----END PRIVATE KEY-----",
+            "-----BEGIN EC PRIVATE KEY-----\n{body}\n-----END EC PRIVATE KEY-----\necho done",
+        ],
+    )
+    def test_pem_private_key_is_masked_whole(self, text):
+        planted = text.format(pem=self.PEM, pem_one_line=self.PEM.replace("\n", "\\n"), body=self.PEM_BODY)
+        out = masking.mask_text(planted)
+        assert "PLANTEDpem" not in out and self.PEM_BODY[:12] not in out and self.PEM_BODY[-12:] not in out
+        assert masking.MARK in out
+
+    def test_text_after_the_end_marker_survives(self):
+        out = masking.mask_text(f"{self.PEM}\necho done")
+        assert out.endswith("echo done")
+
+    def test_public_key_and_certificate_blocks_are_left_alone(self):
+        text = "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----"
+        assert masking.mask_text(text) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "export FOO={s}",
+            "FOO={s} ./run",
+            "X='{s}'",
+            "tool --region={s}",
+            "set x {s}",
+            "echo {s}",
+            "a={s};b=2",
+        ],
+    )
+    @pytest.mark.parametrize("secret", [AWS_SECRET, "/" + AWS_SECRET[1:], "+" + AWS_SECRET[1:]])
+    def test_forty_char_aws_secret_after_an_innocent_name(self, text, secret):
+        assert len(secret) == 40
+        out = masking.mask_text(text.format(s=secret))
+        assert secret not in out and secret[4:20] not in out, out
+
+    def test_ordinary_paths_after_equals_are_kept(self):
+        for text in ("--root=/Users/me/Projects/some-project/src/main", "PYTHONPATH=/opt/homebrew/lib/python3.12/site-packages",
+                     "cd ~/Projects/ai-runtime-monitor-enterprise/.claude/worktrees"):  # fmt: skip
+            assert masking.mask_text(text) == text

@@ -161,6 +161,11 @@ def scan_credentials(ctx: ReadContext) -> list[Credential]:
     return _scan(ctx)[0]
 
 
+def scan_credentials_with_gaps(ctx: ReadContext) -> tuple[list[Credential], list[str]]:
+    """The credential nodes, and the shown paths of sources that exist but could not be read."""
+    return _scan(ctx)
+
+
 def _reach(agent: Agent, ctx: ReadContext) -> tuple[Tri, str | None, str | None]:
     """Return (state, basis, reason) for this agent by the rule of section 6."""
     if agent.kind == "cli":

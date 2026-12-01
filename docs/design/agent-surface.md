@@ -522,6 +522,13 @@ read: the Keychain service and account names for Claude Code's own login.
   under a name that does not look like a secret. An unquoted value ends at `;`, `&`, `|`
   or `)`, which end it for the shell too. Masking is applied only to text about to be
   returned, never to the whole table.
+- **Masking is frozen** (ruling 2026-12-02). It recognises GitHub, OpenAI/Anthropic and
+  Slack token prefixes, AWS key ids, a 40-character AWS secret (including after `=` and with
+  a leading `/`), PEM private-key blocks, and values in a secret position (flag, `NAME=value`,
+  header, user:password, URL userinfo and query). A new gap is fixed only if it leaks one of
+  those shapes or fails a generated test; otherwise it is recorded here or as an issue.
+  Not masked: an MCP server's name; a quoted header inside a command string that is split
+  on spaces.
 - **Stored commands contain unmasked secrets.** Masking happens when text is returned,
   not when it is stored: the database holds commands as observed, including 56 on this
   machine that contain a token or key id. Tracked for v0.3.0 (mask at write time).

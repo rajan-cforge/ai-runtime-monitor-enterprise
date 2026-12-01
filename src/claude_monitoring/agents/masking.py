@@ -50,15 +50,23 @@ _PREFIX_RE = re.compile(
 )
 _KEY_ID_RE = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 _LONG_TOKEN_RE = re.compile(r"(?<![\w/.~-])(?=[A-Za-z0-9+_=-]*\d)(?:[A-Fa-f0-9]{32,}|[A-Za-z0-9+_=-]{40,})(?![\w/.-])")
-_B64_40_RE = re.compile(r"(?<![A-Za-z0-9/+=~.])[A-Za-z0-9+][A-Za-z0-9/+]{39}(?![A-Za-z0-9/+=])")
-"""An AWS secret access key: exactly 40 base64 characters, which may include ``/`` and ``+``.
-It must not start with ``/``, ``~`` or ``.``, so an absolute or home-relative path is not matched."""
+_B64_40_RE = re.compile(r"(?<![A-Za-z0-9/+~.])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])")
+"""An AWS secret access key: a run of exactly 40 base64 characters, which may include and
+start with ``/`` or ``+``, and may follow ``=``. A path made only of these characters, exactly
+40 long, with upper case, lower case and a digit, is masked too: over-masking is accepted."""
+_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.DOTALL)
+"""A PEM private key, from its BEGIN line to its END line, or to the end of the text."""
 _B64_NEAR_KEY_ID_RE = re.compile(r"(?<![A-Za-z0-9/+=~.])[A-Za-z0-9+][A-Za-z0-9/+=]{29,}(?![A-Za-z0-9/+=])")
 
 
 def _mixed(token: str) -> bool:
     """True for a token with upper case, lower case and a digit: the shape of a key, not of a path."""
     return any(c.isupper() for c in token) and any(c.islower() for c in token) and any(c.isdigit() for c in token)
+
+
+def _pem(text: str) -> str:
+    """A private key block is replaced whole, before any other pass can split it."""
+    return _PEM_RE.sub(MARK, text)
 
 
 def _flags(text: str) -> str:
@@ -109,6 +117,7 @@ def _token_shapes(text: str) -> str:
 
 
 _PASSES: list[Callable[[str], str]] = [
+    _pem,
     _auth_headers,
     _urls,
     _user_pass,

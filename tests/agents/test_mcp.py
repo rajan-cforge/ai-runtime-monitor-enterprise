@@ -481,3 +481,20 @@ class TestMaskedPartsCount:
         assert d["two"].masked_parts == 2
         assert d["cmd"].masked_parts == 2
         assert d["url"].masked_parts == 2
+
+
+class TestReviewFindingUrlQueryWithoutEquals:
+    """A URL query with no '=' is a bare value. It must not be shown as a parameter name."""
+
+    @pytest.mark.parametrize(
+        "query",
+        ["ghp_PLANTEDquery0000000000000000000000000001", "PLANTEDbareQueryValue9", "a=1&ghp_PLANTEDquery0000000000000000000000000002",
+         "sk-PLANTEDquery000000000000000000000=x", "PLANTED%20value"],
+    )  # fmt: skip
+    def test_bare_or_token_named_query_parts_are_masked(self, ctx, query):
+        d = defs(ctx, {"r": {"type": "sse", "url": f"https://h.example/sse?{query}"}})["r"]
+        assert "PLANTED" not in json.dumps(d.to_dict()) + repr(d), d.url
+
+    def test_ordinary_query_names_are_kept(self, ctx):
+        d = defs(ctx, {"r": {"type": "http", "url": "https://h.example/v1?mode=fast&region=eu"}})["r"]
+        assert d.url == "https://h.example/v1?mode=[masked]&region=[masked]"

@@ -101,13 +101,25 @@ def _cell(findings: list[Finding], keys: tuple[str, ...]) -> dict[str, Any] | No
     return {"state": Tri.NO.value, "label": relevant[0].label, "reason": None}
 
 
+def _unread_reason(findings: list[Finding]) -> str | None:
+    """Why part of a settings scope could not be read, if any part could not."""
+    for f in findings:
+        if f.key in ("settings_file", "managed_configuration_profile") and f.state is Tri.UNKNOWN:
+            return f.reason
+    return None
+
+
 def _mode(findings: list[Finding]) -> dict[str, Any]:
-    cell = _cell(findings, ("permission_mode",))
-    if cell is not None:
-        return cell
-    file_cell = next((f for f in findings if f.key == "settings_file" and f.state is Tri.UNKNOWN), None)
-    if file_cell is not None:
-        return {"state": Tri.UNKNOWN.value, "label": None, "reason": file_cell.reason}
+    """The scope's permission mode. A set mode is known. "Not set" is known only when
+    every source of the scope was read; otherwise the mode is unknown, with the reason."""
+    modes = [f for f in findings if f.key == "permission_mode"]
+    yes = next((f for f in modes if f.state is Tri.YES), None)
+    if yes is not None:
+        return {"state": Tri.YES.value, "label": yes.label, "reason": None}
+    unknown = next((f for f in modes if f.state is Tri.UNKNOWN), None)
+    reason = unknown.reason if unknown is not None else _unread_reason(findings)
+    if reason:
+        return {"state": Tri.UNKNOWN.value, "label": None, "reason": reason}
     return {"state": Tri.NO.value, "label": "not set", "reason": None}
 
 
@@ -123,17 +135,22 @@ def scope_summary(scope: str, findings: list[Finding], last_session: str | None 
             "mode_now": _cell(findings, ("permission_mode_now",)),
         }
     project = scope.split(":", 1)[1] if scope.startswith("project:") else None
-    counts = {
+    counts: dict[str, int] | None = {
         "allow": sum(1 for f in findings if f.key == "allow_rule"),
         "ask": sum(1 for f in findings if f.key == "ask_rule"),
         "deny": sum(1 for f in findings if f.key == "deny_rule"),
         "additional_directories": sum(1 for f in findings if f.key == "additional_directory"),
     }
+    # Zero rules is a fact only if a settings source was read. If none was, there are no counts.
+    files = [f for f in findings if f.key == "settings_file"]
+    if files and all(f.state is Tri.UNKNOWN for f in files):
+        counts = None
     out: dict[str, Any] = {
         "scope": scope,
         "mode": _mode(findings),
         "sandbox": _cell(findings, ("sandbox_enabled",)),
         "counts": counts,
+        "rules_unknown_reason": _unread_reason([f for f in findings if f.key == "settings_file"]),
         "notable": notable(findings, project),
     }
     if project is not None:

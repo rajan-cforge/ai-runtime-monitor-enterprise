@@ -244,6 +244,8 @@ def unattributed_file_events(conn: sqlite3.Connection, now: datetime.datetime | 
 
 def touched_state(actions: AgentActions | None, credential_id: str) -> dict[str, Any]:
     """The ``touched`` cell for one credential and one agent. Never ``known-no``."""
+    if actions is not None and actions.error:
+        return {"state": Tri.UNKNOWN.value, "reason": actions.error}  # a partial read is not evidence
     if actions is not None and credential_id in actions.touched:
         return {"state": Tri.YES.value, **actions.touched[credential_id]}
     reason = REASON_NO_REFERENCE if actions is not None and actions.has_tool_telemetry else REASON_NO_TELEMETRY

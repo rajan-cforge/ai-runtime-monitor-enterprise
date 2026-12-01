@@ -789,3 +789,103 @@ class TestActionsThroughTheApi:
             blob += json.dumps(api.build_detail(agent.id, acted))
         for value in [*WIRED_SECRETS.values(), ACTION_SECRET, str(acted.ctx.home)]:
             assert value not in blob
+
+
+class TestReviewFindingsThroughTheApi:
+    """Independent review of T2+T3 (2026-12-02), INV-C findings 4 to 10."""
+
+    def test_agent_without_a_settings_reader_has_unknown_summary_cells_not_blank(self, acted):
+        row = next(a for a in api.build_list(acted)["agents"] if a["id"] == "sculptor")
+        for cell in ("permission_mode", "bypass_flag"):
+            assert row["summary"][cell]["state"] == "unknown"
+            assert row["summary"][cell]["reason"] == "this agent's own permission model is not read"
+        assert row["counts"]["notable"] is None and row["counts"]["projects"] is None
+
+    def test_unparseable_user_settings_make_plugins_and_hooks_unknown_in_coverage(self, acted):
+        import dataclasses
+
+        from claude_monitoring.agents.findings import ReadContext
+
+        (acted.ctx.home / ".claude" / "settings.json").write_text("{not json")
+        again = api.assemble(acted.agents, acted.states, acted.ctx, ReadContext(home=acted.ctx.home))
+        again = dataclasses.replace(again, actions=acted.actions)
+        d = api.build_detail("claude-code", again)
+        cov = d["coverage"]["integrations"]
+        assert cov["level"] != "full" and "settings file could not be parsed as JSON" in cov["reason"]
+        assert d["permissions"]["user"]["counts"] is None
+        assert d["status"]["plugins"] == {"state": "unknown", "reason": "settings file could not be parsed as JSON"}
+
+    def test_failed_activity_read_is_unknown_with_its_own_reason_everywhere(self, acted):
+        import dataclasses
+
+        from claude_monitoring.agents.actions import AgentActions
+
+        broken = AgentActions(has_sessions=True, has_tool_telemetry=True, error="the activity tables could not be read")
+        broken.touched["cred:aws_profile:prod-admin@~/.aws/config"] = {"count": 1, "last_seen": "x", "evidence": []}
+        c = dataclasses.replace(acted, actions={**acted.actions, "claude-code": broken})
+        d = api.build_detail("claude-code", c)
+        assert {e["touched"]["state"] for e in d["credentials"]} == {"unknown"}
+        assert {e["touched"]["reason"] for e in d["credentials"]} == {"the activity tables could not be read"}
+        row = next(a for a in api.build_list(c)["agents"] if a["id"] == "claude-code")
+        assert row["counts"]["credentials_touched"] is None
+        node = next(n for n in api.build_list(c)["credentials"] if n["label"] == "prod-admin")
+        assert node["touched"]["state"] == "unknown"
+        assert d["actions"] == {"state": "unknown", "reason": "the activity tables could not be read"}
+
+    def test_unreadable_credential_source_is_in_status_not_silently_missing(self, wired):
+        import os
+
+        from claude_monitoring.agents.findings import ReadContext
+
+        path = wired.ctx.home / ".aws" / "config"
+        os.chmod(path, 0o000)
+        try:
+            again = api.assemble(wired.agents, wired.states, wired.ctx, ReadContext(home=wired.ctx.home))
+            status = api.build_list(again)["status"]["credentials"]
+        finally:
+            os.chmod(path, 0o600)
+        assert status["state"] == "unknown" and "~/.aws/config" in status["reason"]
+
+    def test_failed_credential_scan_is_in_status(self, wired, monkeypatch):
+        from claude_monitoring.agents.findings import ReadContext
+
+        def boom(ctx):
+            raise RuntimeError("PLANTED-scan-error")
+
+        monkeypatch.setattr(api, "scan_credentials_with_gaps", boom)
+        again = api.assemble(wired.agents, wired.states, wired.ctx, ReadContext(home=wired.ctx.home))
+        payload = api.build_list(again)
+        assert payload["credentials"] == [] and payload["status"]["credentials"]["state"] == "unknown"
+        assert "PLANTED" not in json.dumps(payload)
+
+    def test_failed_mcp_scan_says_so_instead_of_location_not_known(self, wired, monkeypatch):
+        from claude_monitoring.agents import mcp as mcp_mod
+        from claude_monitoring.agents.findings import ReadContext
+
+        def boom(agent, ctx):
+            raise RuntimeError("PLANTED-mcp-error")
+
+        monkeypatch.setattr(mcp_mod, "scan_definitions", boom)
+        again = api.assemble(wired.agents, wired.states, wired.ctx, ReadContext(home=wired.ctx.home))
+        d = api.build_detail("claude-code", again)
+        assert d["status"]["mcp_servers"] == {"state": "unknown", "reason": "the MCP configuration scan failed"}
+        assert d["counts"]["mcp_servers"] is None and "PLANTED" not in json.dumps(d)
+
+    def test_cli_prints_the_reason_for_an_unknown_version(self, populated, capsys, monkeypatch):
+        import sqlite3
+
+        c = sqlite3.connect(":memory:")
+        c.execute("CREATE TABLE browser_sessions (id INTEGER PRIMARY KEY, service TEXT NOT NULL, visit_time TEXT)")
+        c.execute("INSERT INTO browser_sessions (service, visit_time) VALUES ('Claude Web', 'x')")
+        agents = registry.discover_agents(populated, c)
+        procs = [ProcessInfo(1, 0, "launchd", "/sbin/launchd", ("/sbin/launchd",), same_user=False)]
+        states = runstate.compute_run_states(agents, procs, populated, self_pid=999_999, launchd_pids={}, vigil_pids=[])
+        monkeypatch.setattr(api, "collect", lambda: api.Collected(agents, states, populated))
+        agents_cli.main([])
+        out = capsys.readouterr().out
+        assert "unknown (no version found for this agent)" in out
+
+    def test_page_never_renders_a_dash_for_an_unread_fact(self):
+        js = resources.files("claude_monitoring").joinpath("web", "agents.js").read_text()
+        assert '"—", "state-known-no"' not in js
+        assert "rules_unknown_reason" in js and "mcp_servers" in js

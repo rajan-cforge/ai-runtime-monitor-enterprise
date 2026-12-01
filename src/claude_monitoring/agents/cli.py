@@ -22,7 +22,7 @@ def _state_text(cell: dict[str, Any]) -> str:
 def _print_list(payload: dict[str, Any]) -> None:
     rows = [("AGENT", "KIND", "VERSION", "STATE")]
     for agent in payload["agents"]:
-        version = agent["version"]["value"] or "unknown"
+        version = agent["version"]["value"] or f"unknown ({agent['version']['reason']})"
         rows.append((agent["id"], agent["kind"], version, _state_text(agent["run_state"])))
     widths = [max(len(r[i]) for r in rows) for i in range(3)]
     for row in rows:

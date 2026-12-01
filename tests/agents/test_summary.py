@@ -234,3 +234,71 @@ class TestCoverageCountsFactsNotRules:
             [f("reader", "reader", state=Tri.UNKNOWN, reason="reader_error: RuntimeError")]
         )
         assert cov["level"] == "none" and "reader_error: RuntimeError" in cov["reasons"]
+
+
+class TestReviewFindingsUnknownIsNotZero:
+    """Independent review of T2+T3 (2026-12-02), INV-C: a scope that could not be read has no counts."""
+
+    def test_unreadable_scope_has_no_counts_and_says_why(self):
+        scope = "project:~/gone"
+        found = [f("settings_file", "settings file", scope=scope, state=Tri.UNKNOWN, reason="project path missing")]
+        s = summary.scope_summary(scope, found)
+        assert s["counts"] is None and s["rules_unknown_reason"] == "project path missing"
+        assert s["notable"] == []
+
+    def test_readable_scope_has_counts_and_no_unknown_reason(self):
+        found = rules("Bash(a)") + [f("settings_file", "settings file present")]
+        s = summary.scope_summary("user", found)
+        assert s["counts"]["allow"] == 1 and s["rules_unknown_reason"] is None
+
+    def test_one_unreadable_file_beside_a_readable_one_keeps_counts_and_flags_them(self):
+        scope = "project:/p"
+        found = rules("Bash(a)", scope=scope) + [
+            f("settings_file", "settings file present", scope=scope),
+            f(
+                "settings_file",
+                "settings file",
+                scope=scope,
+                state=Tri.UNKNOWN,
+                reason="settings file could not be parsed as JSON",
+            ),
+            f("permission_mode", "not set", scope=scope, state=Tri.NO),
+        ]
+        s = summary.scope_summary(scope, found)
+        assert s["counts"]["allow"] == 1
+        assert s["rules_unknown_reason"] == "settings file could not be parsed as JSON"
+        assert s["mode"] == {"state": "unknown", "label": None, "reason": "settings file could not be parsed as JSON"}
+
+    def test_a_set_mode_is_known_even_beside_an_unreadable_file(self):
+        scope = "project:/p"
+        found = [
+            f("permission_mode", "plan", scope=scope),
+            f(
+                "settings_file",
+                "settings file",
+                scope=scope,
+                state=Tri.UNKNOWN,
+                reason="settings file could not be read",
+            ),
+        ]
+        assert summary.scope_summary(scope, found)["mode"]["label"] == "plan"
+
+    def test_managed_mode_is_unknown_while_the_profile_is_not_read(self):
+        found = [
+            f("settings_file", "no settings file", scope="managed", state=Tri.NO),
+            f(
+                "managed_configuration_profile",
+                "p",
+                scope="managed",
+                state=Tri.UNKNOWN,
+                reason="managed configuration profile not read",
+            ),
+        ]
+        s = summary.scope_summary("managed", found)
+        assert s["mode"] == {"state": "unknown", "label": None, "reason": "managed configuration profile not read"}
+        assert s["sources"]["state"] == "unknown"
+
+    def test_user_scope_with_no_file_is_known_not_set(self):
+        s = summary.scope_summary("user", [f("settings_file", "no settings file", state=Tri.NO)])
+        assert s["mode"] == {"state": "known-no", "label": "not set", "reason": None}
+        assert s["counts"] == {"allow": 0, "ask": 0, "deny": 0, "additional_directories": 0}

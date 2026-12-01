@@ -135,6 +135,17 @@ def _path_segment(segment: str) -> str:
     return segment
 
 
+def _query_part(pair: str) -> str:
+    """One query parameter as shown: ``name=[masked]``. A part with no ``=`` is a bare value, and a
+    name that is itself secret-like is not a name: both are masked whole."""
+    if "=" not in pair:
+        return MARK
+    name = pair.split("=", 1)[0]
+    if _token_shaped(name) or mask_text(name) != name:
+        return f"{MARK}={MARK}"
+    return f"{name}={MARK}"
+
+
 def _redact_url(raw: str) -> tuple[str, str]:
     """Return (identity, shown) for a URL: scheme, host, port and path; never userinfo or query values."""
     try:
@@ -150,8 +161,9 @@ def _redact_url(raw: str) -> tuple[str, str]:
     # neither shown nor part of the identity.
     path = "/".join(_path_segment(segment) for segment in parts.path.split("/"))
     identity = f"{parts.scheme}://{netloc}{path}"
-    names = [pair.split("=", 1)[0] for pair in parts.query.split("&") if pair]
-    shown = identity + ("?" + "&".join(f"{name}={MARK}" for name in names) if names else "")
+    shown = identity + (
+        "?" + "&".join(_query_part(pair) for pair in parts.query.split("&") if pair) if parts.query else ""
+    )
     return identity, shown
 
 

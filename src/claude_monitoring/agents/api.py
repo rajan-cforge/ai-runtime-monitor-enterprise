@@ -22,7 +22,11 @@ from claude_monitoring.agents import actions as actions_mod
 from claude_monitoring.agents import entitlements, mcp, registry, runstate, summary
 from claude_monitoring.agents.findings import Finding, ReadContext, run_readers
 from claude_monitoring.agents.model import Agent, Tri, tilde
-from claude_monitoring.agents.readers.credentials_in_reach import Credential, scan_credentials
+from claude_monitoring.agents.readers.credentials_in_reach import (
+    Credential,
+    scan_credentials,
+    scan_credentials_with_gaps,
+)
 from claude_monitoring.agents.registry import DiscoveryContext
 from claude_monitoring.agents.runstate import RunState
 
@@ -50,6 +54,8 @@ _NOT_BUILT = {
     "actions": "per-agent actions were not read",
 }
 _NO_MCP_LOCATION = "this agent's MCP configuration location is not known to Vigil"
+_MCP_SCAN_FAILED = "the MCP configuration scan failed"
+_NO_PERMISSION_MODEL = "this agent's own permission model is not read"
 _READERS_DID_NOT_RUN = "the permission readers did not run"
 _ACTIONS_NOT_READ = "the activity tables were not read"
 _NO_SESSIONS = "no session telemetry for this agent"
@@ -76,6 +82,11 @@ class Collected:
     actions: dict[str, actions_mod.AgentActions] | None = None
     """agent id -> what it did in the window. ``None`` when the activity tables were not read."""
     unattributed_file_events: int | None = None
+    credential_gaps: list[str] = field(default_factory=list)
+    """Shown paths of credential sources that could not be read."""
+    credential_scan_failed: bool = False
+    mcp_failed: set[str] = field(default_factory=set)
+    """Agent ids whose MCP configuration scan raised."""
 
 
 def _session_projects(conn: Any, agent_types: tuple[str, ...]) -> dict[str, str]:
@@ -111,6 +122,7 @@ def assemble(
     """Run the readers for every agent and gather the shared credential nodes."""
     found: dict[str, list[Finding]] = {}
     servers: dict[str, mcp.ScanResult] = {}
+    mcp_failed: set[str] = set()
     for agent in agents:
         per_agent = replace(
             read_ctx,
@@ -120,16 +132,20 @@ def assemble(
         found[agent.id] = run_readers(agent, per_agent)
         try:
             servers[agent.id] = mcp.scan_definitions(agent, per_agent)
-        except Exception as exc:  # the reader's own finding already says the scan failed
+        except Exception as exc:  # reported in status as a failed scan, never as "no servers"
             logger.warning("MCP scan failed: %s", type(exc).__name__)
+            mcp_failed.add(agent.id)
+    gaps: list[str] = []
+    scan_failed = False
     try:
-        credentials = scan_credentials(read_ctx)
-    except Exception as exc:  # the edges still say what each reader found
+        credentials, gaps = scan_credentials_with_gaps(read_ctx)
+    except Exception as exc:  # reported in status: an empty list must not read as "no credentials"
         logger.warning("credential scan failed: %s", type(exc).__name__)
-        credentials = []
+        credentials, scan_failed = [], True
     return Collected(
-        agents, states, ctx, found, credentials, readers_ran=True, project_last=project_last or {}, mcp=servers
-    )
+        agents, states, ctx, found, credentials, readers_ran=True, project_last=project_last or {}, mcp=servers,
+        credential_gaps=gaps, credential_scan_failed=scan_failed, mcp_failed=mcp_failed,
+    )  # fmt: skip
 
 
 def collect() -> Collected:
@@ -187,12 +203,27 @@ def _unknown(reason: str) -> dict[str, Any]:
 
 
 def _status(c: Collected, agent: Agent | None = None) -> dict[str, dict[str, Any]]:
-    """Every section whose data is not available, and why. An empty list elsewhere means "none found"."""
+    """Every section whose data is not available or not complete, and why.
+
+    An empty list in the response means "none found" only when this has no entry for that section.
+    """
     status = {name: _unknown(reason) for name, reason in _NOT_BUILT.items()}
     if not c.readers_ran:
         status["mcp_servers"] = _unknown(_READERS_DID_NOT_RUN)
+    elif agent is not None and agent.id in c.mcp_failed:
+        status["mcp_servers"] = _unknown(_MCP_SCAN_FAILED)
     elif agent is not None and not (c.mcp.get(agent.id) and c.mcp[agent.id].applies):
         status["mcp_servers"] = _unknown(_NO_MCP_LOCATION)
+    elif agent is None and c.mcp_failed:
+        status["mcp_servers"] = _unknown(_MCP_SCAN_FAILED + " for: " + ", ".join(sorted(c.mcp_failed)))
+    if c.credential_scan_failed:
+        status["credentials"] = _unknown("the credential scan failed")
+    elif c.credential_gaps:
+        status["credentials"] = _unknown("could not be read: " + ", ".join(c.credential_gaps))
+    if agent is not None:
+        unread = _settings_unread(c.findings.get(agent.id, []))
+        if unread:
+            status["plugins"] = _unknown(unread)
     if not c.readers_ran:
         status["permissions"] = _unknown(_READERS_DID_NOT_RUN)
         status["credentials"] = _unknown(_READERS_DID_NOT_RUN)
@@ -247,6 +278,19 @@ def _actions_coverage(agent: Agent, c: Collected) -> dict[str, Any]:
     return _level([tools, tools, tools, hosts], reasons, _NO_SESSIONS)
 
 
+def _settings_unread(found: list[Finding]) -> str | None:
+    """Why the user-level settings file could not be read, if it could not. Plugins and hooks live there."""
+    for f in found:
+        if (
+            f.reader == "claude_code_settings"
+            and f.key == "settings_file"
+            and f.scope == "user"
+            and f.state is Tri.UNKNOWN
+        ):
+            return f.reason
+    return None
+
+
 def _is_credential_edge(f: Finding) -> bool:
     return f.category == "credential" and f.key != "credential_source"
 
@@ -284,6 +328,13 @@ def _coverage(agent: Agent, state: RunState, c: Collected) -> dict[str, dict[str
             reasons.append(f.reason or "")
         else:
             kinds.setdefault(kind, Tri.YES)
+    unread = _settings_unread(found)
+    if unread:  # plugins and hooks are declared in the settings file that could not be read
+        kinds["plugins"] = kinds["hooks"] = Tri.UNKNOWN
+        reasons.append(unread)
+    if agent.id in c.mcp_failed:
+        kinds["mcp_configured"] = Tri.UNKNOWN
+        reasons.append(_MCP_SCAN_FAILED)
     out["integrations"] = _level([*kinds.values(), runtime_state], [*reasons, gap], gap or "nothing was read")
     out["actions"] = _actions_coverage(agent, c)
     return out
@@ -319,11 +370,13 @@ def _bypass_cell(found: list[Finding]) -> dict[str, Any]:
     }
 
 
-def _summary_cells(agent: Agent, c: Collected) -> dict[str, Any] | None:
-    """The handful of permission facts shown on the list row. ``None`` when no settings reader applies."""
+def _summary_cells(agent: Agent, c: Collected) -> dict[str, Any]:
+    """The handful of permission facts shown on the list row. Unknown, with the reason, when no settings reader applies."""
     found = c.findings.get(agent.id, [])
     if not any(f.reader == "claude_code_settings" for f in found):
-        return None
+        reason = _NO_PERMISSION_MODEL if c.readers_ran else _READERS_DID_NOT_RUN
+        cell = {"state": Tri.UNKNOWN.value, "label": None, "reason": reason, "beside": None}
+        return {"permission_mode": cell, "bypass_flag": cell}
     user = [f for f in found if f.scope == "user"]
     grouped = summary.group_permissions(found, c.project_last.get(agent.id, {}))
     return {
@@ -350,6 +403,9 @@ def _summary(agent: Agent, state: RunState, c: Collected) -> dict[str, Any]:
     run = state.to_dict(c.ctx.home)
     found = c.findings.get(agent.id, [])
     edges = [f for f in found if _is_credential_edge(f)]
+    has_settings = any(f.reader == "claude_code_settings" for f in found)
+    acts = _acts(agent, c)
+    scan = c.mcp.get(agent.id)
     return {
         "id": agent.id,
         "aliases": list(agent.aliases),
@@ -366,14 +422,14 @@ def _summary(agent: Agent, state: RunState, c: Collected) -> dict[str, Any]:
             "credentials_in_reach": sum(1 for f in edges if f.state is Tri.YES) if c.readers_ran else None,
             "credentials_reach_unknown": sum(1 for f in edges if f.state is Tri.UNKNOWN) if c.readers_ran else None,
             # Unknown, not zero, for an agent whose tool events Vigil does not see.
-            "credentials_touched": len(_acts(agent, c).touched)
-            if _acts(agent, c) is not None and _acts(agent, c).has_tool_telemetry
+            "credentials_touched": len(acts.touched)
+            if acts is not None and acts.has_tool_telemetry and not acts.error
             else None,
-            "projects": len({f.scope for f in found if f.scope.startswith("project:")}),
-            "notable": _notable_count(found),
+            "projects": len({f.scope for f in found if f.scope.startswith("project:")}) if has_settings else None,
+            "notable": _notable_count(found) if has_settings else None,
             "plugins": sum(1 for f in found if f.key == "plugin" and f.state is Tri.YES),
-            "mcp_servers": len({d.id for d in c.mcp[agent.id].definitions})
-            if c.mcp.get(agent.id) and c.mcp[agent.id].applies
+            "mcp_servers": len({d.id for d in scan.definitions})
+            if scan and scan.applies and agent.id not in c.mcp_failed
             else None,
         },
     }
@@ -441,10 +497,17 @@ def _credential_nodes(c: Collected) -> list[dict[str, Any]]:
         if c.actions is None:
             touched = _unknown(_ACTIONS_NOT_READ)
         else:
-            who = [a.id for a in c.agents if a.id in c.actions and cred.id in c.actions[a.id].touched]
+            who = [
+                a.id
+                for a in c.agents
+                if a.id in c.actions and not c.actions[a.id].error and cred.id in c.actions[a.id].touched
+            ]
+            errors = sorted({c.actions[a.id].error for a in c.agents if a.id in c.actions and c.actions[a.id].error})
             if who:
                 count = sum(c.actions[a].touched[cred.id]["count"] for a in who)
                 touched = {"state": Tri.YES.value, "agents": who, "count": count}
+            elif errors:
+                touched = _unknown(errors[0])
             else:
                 touched = _unknown(actions_mod.REASON_NO_REFERENCE)
         nodes.append(
