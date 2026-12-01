@@ -479,6 +479,11 @@ read: the Keychain service and account names for Claude Code's own login.
   LaunchAgent plist alone reads `unknown`. App bundles whose `Info.plist` cannot be read
   are listed together as one `app:unreadable` entry, because without the bundle
   identifier they cannot be matched to an agent.
+- **Docker Desktop makes "not running" unknowable.** ✔ Docker Desktop's `cagent` process
+  has no readable executable, its direct parent is launchd, and launchd does not list
+  its pid under any label (checked 2026-12-01). Nothing but its own `argv[0]` says what
+  it is, and that is not trusted. While Docker Desktop runs, every agent that is not
+  running reads `unknown (1 of this user's processes could not be read)`.
 - **Run-state for agents that run under node** (Codex CLI, Gemini CLI, OpenClaw): a node
   process is classified only when the argument directly after `node` is an absolute
   script path, or launchd reports its pid. If any other node process is running, these
